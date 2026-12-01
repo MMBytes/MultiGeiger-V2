@@ -9,6 +9,32 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.37 — Saving the settings no longer changes the hidden LNA setting
+
+For all boards except the Heltec WiFi LoRa 32 V4, which shows this setting.
+No change in how the nodes measure or upload.
+
+1. **Saving the settings page no longer switches off the LNA setting on
+   boards that don't show it.** The "Receive through the LNA" box (for the
+   Heltec V4.3 radio front end) is on the settings page only on the Heltec
+   V4. On every other board, the first save stored it as off and the save
+   result listed it as changed ("Changed: lora_lna"), although nobody had
+   touched it. Only the Heltec V4.3 radio code uses this setting, so no node
+   behaved differently. A save on those boards now keeps the stored value,
+   and the save result no longer mentions it. Where it was already stored
+   as off, it stays that way; it has no effect there, so nothing needs to
+   be done.
+2. **Internal: the settings round-trip test now checks each kind of
+   board.** It sends only the boxes that board's page shows (no LoRa, XIAO
+   with Wio-SX1262, Heltec V4). Before, it ticked the LNA box on a board
+   without LoRa, which no real page can send, so the problem went unnoticed.
+   Two new host tests cover the LNA box with and without the front end.
+3. **Internal: the version header include in `syslog.c` is marked as
+   needed.** It is used only inside a log line, which the unused-include
+   check cannot see.
+
+---
+
 ## V2.8.36 — Code clean-up: each source file includes the headers it uses
 
 For all boards. Internal clean-up only, no change in behaviour.

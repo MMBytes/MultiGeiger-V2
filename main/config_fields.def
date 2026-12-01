@@ -652,6 +652,8 @@ X_BOOL(lorawan_high_power,     "lora_hp",      false)
 // (true, as Meshtastic defaults) or bypass it, for sites with strong
 // transmitters nearby (Heltec wiki "LNA"). Ignored on a V4.2 (GC1109) and on
 // boards without a front end. Transmit always uses the PA on a V4.3.
+// V2.8.37: the box is on the page only where HAL_HAS_LORA_FEM is 1; elsewhere
+// a save keeps the stored value (config_apply_form) instead of clearing it.
 X_BOOL(lorawan_lna,            "lora_lna",     true)
 // V2.8.14: uplink data rate. 0 = ADR (the network picks DR and TX power —
 // default, right for most nodes); 1..6 = fixed DR0..DR5, ADR off (stationary

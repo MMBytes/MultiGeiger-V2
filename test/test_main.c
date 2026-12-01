@@ -3130,24 +3130,54 @@ static bool form_rejected_has(const char *key) {
     return strstr(g_form_res.rejected, key) != NULL;
 }
 
-static int test_form_roundtrip_unchanged(void) {
-    // The page POSTs every ticked box and every value. Re-submitting the
-    // defaults (default-true bools ticked, nothing else) must store exactly
-    // what was saved: no rule may move a field that the user did not touch.
+/** @brief True if the /config page renders the checkbox `key` on a board with `caps`.
+ *
+ *  Mirrors the board gates in http_server.c config_get(): the LoRaWAN block
+ *  (lora_en, lora_hp) exists only with a LoRa radio, and the LNA box only on a
+ *  board with the Heltec front end. lora_hp is greyed (not POSTed) without the
+ *  front end; it defaults to false, so that does not matter for a defaults
+ *  body. https_en and sd_stand are gated by
+ *  HAL_HAS_HTTPS / HAL_HAS_SD_CARD, which the caps do not carry; both default
+ *  to false, so a defaults body never contains them anyway. Keep this in step
+ *  with the page: a box missing here but shown there hides a real POST.
+ */
+static bool form_page_shows(const char *key, const config_form_caps_t *caps) {
+    if (strcmp(key, "lora_en") == 0 || strcmp(key, "lora_hp") == 0) return caps->has_lorawan;
+    if (strcmp(key, "lora_lna") == 0) return caps->has_lorawan && caps->has_lora_fem;
+    return true;
+}
+
+/** @brief Re-submit the stored defaults exactly as the page would on a board with `caps`. */
+static int form_roundtrip_check(const config_form_caps_t *caps) {
     form_reset();
     char body[1024];
     int n = 0;
     for (size_t i = 0; i < SCHEMA_N; i++) {
-        if (k_schema[i].type == 'B' && k_schema[i].def != 0)
+        if (k_schema[i].type == 'B' && k_schema[i].def != 0 && form_page_shows(k_schema[i].key, caps))
             n += snprintf(body + n, sizeof body - (size_t)n, "%s=on&", k_schema[i].key);
     }
     snprintf(body + n, sizeof body - (size_t)n, "save=1");
-    config_form_caps_t caps = form_caps_none();
-    form_apply(body, &caps);
+    form_apply(body, caps);
     EXPECT_TRUE(memcmp(&g_form_next, &g_form_prev, sizeof g_form_next) == 0);
     EXPECT_STREQ(g_form_res.rejected, "");
     EXPECT_TRUE(!g_form_res.restart_requested);
     return 1;
+}
+
+static int test_form_roundtrip_unchanged(void) {
+    // The page POSTs every ticked box and every value. Re-submitting the
+    // defaults (default-true bools ticked, nothing else) must store exactly
+    // what was saved: no rule may move a field that the user did not touch.
+    // V2.8.37: once per board class, with only the boxes that board's page
+    // shows. Until then the body ticked every default-true box on a bare board,
+    // including lora_lna, which no page without the front end can send; the
+    // first real save on those boards turned lorawan_lna off unnoticed.
+    config_form_caps_t caps = form_caps_none();             // no LoRa (S3D, QT Py, ...)
+    if (!form_roundtrip_check(&caps)) return 0;
+    caps.has_lorawan = true;                                // XIAO + Wio: bare SX1262
+    if (!form_roundtrip_check(&caps)) return 0;
+    caps.has_lora_fem = true;                               // Heltec V4: front end
+    return form_roundtrip_check(&caps);
 }
 
 static int test_form_preclears_bools(void) {
@@ -3681,6 +3711,43 @@ static int test_form_lora_hp_kept_with_fem(void) {
     g_form_next.lorawan_high_power = true;
     form_apply("save=1", &caps);   // unticked box = off, as for every bool
     EXPECT_TRUE(!g_form_next.lorawan_high_power);
+    return 1;
+}
+
+static int test_form_lora_lna_kept_without_fem(void) {
+    // V2.8.37: the LNA box exists only on the Heltec page. Elsewhere a save
+    // must keep the stored value, whatever the body says: before, the bool
+    // pre-clear turned the default (on) off at the first save of every board
+    // without the front end, and the result page reported "Changed: lora_lna".
+    config_form_caps_t caps = form_caps_none();
+    for (int lora = 0; lora < 2; lora++) {          // no radio, then XIAO + Wio
+        caps.has_lorawan = (lora == 1);
+        form_reset();                               // stored: default on
+        form_apply("save=1", &caps);
+        EXPECT_TRUE(g_form_next.lorawan_lna);
+        form_reset();
+        g_form_prev.lorawan_lna = false;            // stored off (flipped by an older save)
+        g_form_next.lorawan_lna = false;
+        form_apply("lora_lna=on", &caps);           // hand-made POST: still no change
+        EXPECT_TRUE(!g_form_next.lorawan_lna);
+    }
+    return 1;
+}
+
+static int test_form_lora_lna_follows_box_with_fem(void) {
+    // On the Heltec the box is on the page, so it behaves like every bool:
+    // ticked = on, absent = off (the "LNA bypass" choice).
+    config_form_caps_t caps = form_caps_none();
+    caps.has_lorawan  = true;
+    caps.has_lora_fem = true;
+    form_reset();
+    form_apply("save=1", &caps);
+    EXPECT_TRUE(!g_form_next.lorawan_lna);
+    form_reset();
+    g_form_prev.lorawan_lna = false;
+    g_form_next.lorawan_lna = false;
+    form_apply("lora_lna=on", &caps);
+    EXPECT_TRUE(g_form_next.lorawan_lna);
     return 1;
 }
 
@@ -5286,6 +5353,8 @@ int main(int argc, char **argv) {
     RUN(test_form_revc_fixed_board_stores_3);
     RUN(test_form_lora_hp_forced_off_without_fem);
     RUN(test_form_lora_hp_kept_with_fem);
+    RUN(test_form_lora_lna_kept_without_fem);
+    RUN(test_form_lora_lna_follows_box_with_fem);
     // V2.8.26: secret fields
     RUN(test_form_secret_empty_keeps);
     RUN(test_form_secret_dash_clears);

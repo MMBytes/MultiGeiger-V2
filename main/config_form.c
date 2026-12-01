@@ -556,6 +556,16 @@ void config_apply_form(config_t *next, const config_t *prev, char *body,
     // board without one (XIAO + Wio) it is greyed and forced off.
     if (!caps->has_lora_fem) next->lorawan_high_power = false;
 
+    // V2.8.37: the LNA box is rendered only on a board with the front end, so
+    // elsewhere it is never POSTed and the bool pre-clear above turned its
+    // default (on) off at the first save, reported as "Changed: lora_lna".
+    // Keep the stored value instead of forcing one: off here would claim "LNA
+    // bypass", a choice nobody made on a board without that hardware. Nothing
+    // reads it on such a board (lorawan.cpp's KCT8103L path, the boot config
+    // dump and the page are all under HAL_HAS_LORA_FEM), so the kept value has
+    // no effect.
+    if (!caps->has_lora_fem) next->lorawan_lna = prev->lorawan_lna;
+
     // ftp_ps_dis is greyed out (and force-unchecked) in the UI when the
     // global wifi_ps_dis is ticked, so the form won't POST it. Preserve the
     // previously saved value rather than clobbering it to false — that way

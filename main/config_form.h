@@ -107,8 +107,9 @@ static inline config_form_caps_t config_form_caps_from_hal(void) {
  *  fields the form does not mention keep their saved value. Every bool is
  *  pre-cleared, because a form only POSTs ticked checkboxes. A matched field
  *  whose value is invalid keeps its prior value and is listed in
- *  `res->rejected`. `prev` is read for the two rules that restore a saved
- *  value (FTP power save, MQTT Mode B CA).
+ *  `res->rejected`. `prev` is read for the three rules that restore a saved
+ *  value (LNA box on a board without the front end, FTP power save, MQTT
+ *  Mode B CA).
  *
  *  @param next  config to edit; caller-owned (config_post() keeps it static,
  *               config_t is ~4 KB and once overflowed the httpd stack, V2.6.4)

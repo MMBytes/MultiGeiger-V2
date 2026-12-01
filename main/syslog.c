@@ -27,7 +27,7 @@
 #include "esp_chip_info.h"     // esp_chip_info — model / rev / cores
 #include "esp_heap_caps.h"     // largest-free-block (fragmentation baseline)
 
-#include "version.h"           // VERSION_STR
+#include "version.h"           // IWYU pragma: keep (VERSION_STR, only used in ESP_LOGI)
 #include "sysinfo.h"           // reset_reason_str
 #include "config.h"            // CFG_HOSTNAME_MAX — s_hostname mirrors cfg->wifi_hostname
 #include "hal.h"               // BOARD_NAME

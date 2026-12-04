@@ -58,6 +58,7 @@
 #include "lorawan.h"          // V2.8.15: lorawan_on_air()
 #include "radio_turn_rule.h"  // V2.8.15: rt_ftps_may_start()
 #include "ftp_due_rule.h"     // V2.8.39: ftp_due_reached() / ftp_due_fresh()
+#include "mqtt_wait_rule.h"   // V2.8.41: mqtt_wait_step()
 #include "util.h"
 
 static const char *TAG = "ftp";
@@ -83,6 +84,13 @@ static const char *TAG = "ftp";
 // (so the FTP prep's mqtt_stop() is a quick clean DISCONNECT instead of
 // waiting out a TLS connect), and the deferred gratuitous ARP has gone out.
 #define FTP_SETTLE_MS         15000
+// V2.8.41: longest wait for a running MQTT connect attempt before an upload
+// stops MQTT anyway. One attempt normally takes at most two of esp-mqtt's
+// 10 s network timeouts (TCP/TLS connect, then the wait for the broker's
+// CONNACK; a DNS lookup or the Home Assistant setup publishes can add to
+// that), so 25 s lets a normal attempt end on its own; beyond it the stop
+// simply waits for the rest.
+#define FTP_MQTT_WAIT_MAX_MS  25000
 
 // V2.3.15: when this many consecutive uploads see -141 (PSA OOM), tear down
 // and re-initialise the PSA crypto subsystem to clear leaked slots. Threshold
@@ -134,8 +142,11 @@ static bool            s_no_server_logged = false;
 // Why a due upload is waiting (V2.8.39), so the wait is logged when it starts
 // and when its reason changes, not on every main-loop pass. Written by the
 // main task; V2.8.40: also read (one enum, torn-free) by log_ftp_get_stats().
-typedef enum { FTP_WAIT_NONE = 0, FTP_WAIT_WIFI, FTP_WAIT_CLOCK } ftp_wait_t;
+typedef enum { FTP_WAIT_NONE = 0, FTP_WAIT_WIFI, FTP_WAIT_CLOCK, FTP_WAIT_MQTT } ftp_wait_t;
 static ftp_wait_t     s_wait_reason    = FTP_WAIT_NONE;
+// V2.8.41: since when a due upload has been waiting for an MQTT connect
+// attempt to end (FTP_MQTT_WAIT_MAX_MS cap). Main task only.
+static mqtt_wait_t     s_mqtt_wait      = {0};
 
 // Public stats — populated at end of each upload attempt by the main task
 // (FTPS runs on main, see [[feedback_main_task_runs_ftps_not_worker.md]]);
@@ -168,6 +179,7 @@ void log_ftp_get_stats(log_ftp_stats_t *out) {
     else if (s_cfg && s_cfg->ftp_host[0] == 0)      out->next_state = LOG_FTP_NEXT_NO_SERVER;
     else if (s_wait_reason == FTP_WAIT_WIFI)        out->next_state = LOG_FTP_NEXT_WAIT_WIFI;
     else if (s_wait_reason == FTP_WAIT_CLOCK)       out->next_state = LOG_FTP_NEXT_WAIT_CLOCK;
+    else if (s_wait_reason == FTP_WAIT_MQTT)        out->next_state = LOG_FTP_NEXT_WAIT_MQTT;
     else                                            out->next_state = LOG_FTP_NEXT_SCHEDULED;
 }
 
@@ -1259,6 +1271,7 @@ void log_ftp_loop(uint32_t now_ms) {
         s_retry_count       = 0;
         s_retry_ms          = 0;
         s_wait_reason       = FTP_WAIT_NONE;   // a wait cut short by switching off
+        s_mqtt_wait.active  = false;           // V2.8.41
         s_interval_min_used = interval_min;    // V2.8.40: nothing to re-base on switch-on
         s_ready             = false;           // V2.8.40: settle again after switch-on
         s_settled           = false;
@@ -1346,6 +1359,39 @@ void log_ftp_loop(uint32_t now_ms) {
         return;
     }
 
+    // V2.8.41: and wait while MQTT is in the middle of a connect attempt. The
+    // FTP prep below stops MQTT, and esp_mqtt_client_stop() waits without
+    // limit for the MQTT task, which only notices the stop between steps —
+    // so a stop during an attempt blocked this (main) task until the attempt
+    // ended: normally up to 10 s per step (two steps) with an unreachable
+    // broker, ~1-2 s for a TLS handshake with a reachable one. Typical cases:
+    // the daily PSA refresh stopped MQTT and the main loop restarted it
+    // seconds before an upload came due (with an interval that divides a day
+    // — 60, 720, 1440 min — the two meet again every day), or the broker is
+    // down and the node's own 30 s retry (mqtt_retry_poll) is in an attempt.
+    // Placed before the OTA check and the busy flag: a waiting upload is not
+    // "busy", so an update, a LoRaWAN exchange or an upload round never waits
+    // for it. Rule shared with periodic.c: mqtt_wait_rule.h (capped at
+    // FTP_MQTT_WAIT_MAX_MS; a used-up cap stays used up while this keeps
+    // checking every pass, an interrupted wait starts afresh). All attempts
+    // start on this task, so no attempt begins between this check and the stop.
+    {
+        bool started = false;
+        const mqtt_wait_result_t mw = mqtt_wait_step(&s_mqtt_wait, mqtt_is_connecting(),
+                                                     now_ms, FTP_MQTT_WAIT_MAX_MS, &started);
+        if (mw == MQTT_WAIT_HOLD) {
+            if (started) ESP_LOGI(TAG, "upload due - waiting for MQTT to finish connecting");
+            s_wait_reason = FTP_WAIT_MQTT;
+            keep_due_times_fresh(now_ms);
+            return;
+        }
+        if (mw == MQTT_WAIT_CAPPED && s_wait_reason == FTP_WAIT_MQTT) {   // log the cap once
+            ESP_LOGW(TAG, "MQTT still connecting after %d s - uploading anyway",
+                     FTP_MQTT_WAIT_MAX_MS / 1000);
+        }
+    }
+    s_wait_reason = FTP_WAIT_NONE;
+
     // Don't run while the TX worker is busy — FTP + TLS POSTs competing for
     // the WiFi link and heap have been observed to overlap cleanly, but a
     // slower FTP could push sensor.community / Radmon into retries. Retry
@@ -1401,6 +1447,7 @@ void log_ftp_loop(uint32_t now_ms) {
     // instead of POST /update. Heltec V2 lifts min_free during upload
     // from ~1 KB to ~40 KB; FeatherS3-D / QT Py the teardown is harmless
     // overhead (heap was never tight).
+    s_mqtt_wait.active = false;   // V2.8.41: this upload starts now; a later one waits afresh
     bool mqtt_was_running = mqtt_is_initialized();
     if (mqtt_was_running) {
         // V2.8.39: "FTP" or "FTPS" as configured (was always "FTPS").

@@ -80,6 +80,23 @@ void mqtt_stop(void);
  */
 bool mqtt_is_initialized(void);
 
+/** @brief True while a connect attempt is running in the MQTT task (V2.8.41).
+ *
+ *  From the start or kick request (set on the main task before
+ *  esp_mqtt_client_start() / esp_mqtt_client_reconnect(), and again on
+ *  MQTT_EVENT_BEFORE_CONNECT) until the end of MQTT_EVENT_CONNECTED (incl.
+ *  the "online" and Home Assistant setup publishes) or MQTT_EVENT_DISCONNECTED;
+ *  false after mqtt_stop(). esp_mqtt_client_stop() blocks its caller until a
+ *  running attempt ends (normally up to the 10 s network timeout per step, two
+ *  steps, e.g. with an unreachable broker), so main-task callers of
+ *  mqtt_stop() — the FTP log upload and the 24 h PSA refresh — wait while this
+ *  is true (capped, mqtt_wait_rule.h). Every attempt is started on the main
+ *  task, so for those callers no attempt can begin between this check and
+ *  the stop. Kept by event deliveries, which esp-mqtt can drop when memory
+ *  is short; the retry (mqtt_retry_poll) therefore does not rely on it.
+ *  Safe from any task (one seq-cst load). */
+bool mqtt_is_connecting(void);
+
 /** @brief Why the last mqtt_init() refused to start a client, or NULL.
  *
  *  V2.8.5: set when the stored configuration cannot be used safely —
@@ -120,11 +137,28 @@ uint32_t mqtt_publish_count(void);
 /** @brief Force an immediate MQTT reconnect attempt (V2.4.30).
  *
  *  Call from the WiFi GOT_IP handler so a re-association reconnects MQTT at
- *  once rather than waiting for esp-mqtt's internal retry timer (30 s, see
- *  reconnect_timeout_ms in mqtt_init). No-op when MQTT is uninitialised
- *  (first boot, before mqtt_init) or already connected. Safe from any task.
+ *  once rather than waiting for the next 30 s retry (V2.8.41:
+ *  mqtt_retry_poll; esp-mqtt's own auto-reconnect is off). No-op without a
+ *  client (first boot, before mqtt_init); esp-mqtt refuses it while
+ *  connected or mid attempt. Safe from any task.
  */
 void mqtt_kick_reconnect(void);
+
+/** @brief Retry a dropped / failed MQTT connection every 30 s (V2.8.41).
+ *
+ *  esp-mqtt's own auto-reconnect is off (its WAIT_RECONNECT sleep made every
+ *  mqtt_stop() while the broker was unreachable block for up to 15 s), so the
+ *  main loop drives the retry: call this on every pass when MQTT may connect
+ *  (WiFi up, services not suspended, no FTP upload imminent, and on
+ *  PSRAM-less boards the TX worker idle). Kicks the client at most once per
+ *  30 s, and not within 30 s of the last failed attempt or dropped session.
+ *  Does not rely on the connected / connecting flags (an event lost when
+ *  memory is short must not stop the retry): esp-mqtt itself refuses the
+ *  kick unless the client is idle between attempts. No-op without a client.
+ *  Main task only.
+ *  @param now_ms  uptime in ms (unsigned difference; a reference up to 60 s
+ *                 ahead reads as "not yet", see mqtt_retry_due()). */
+void mqtt_retry_poll(uint32_t now_ms);
 
 /** @brief Apply MQTT-discovery-affecting config changes live (V2.5.3).
  *

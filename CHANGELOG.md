@@ -9,6 +9,44 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.41 — No more stalls of several seconds when MQTT is stopped while the broker is unreachable
+
+For all boards. Only matters on nodes with MQTT switched on. No change in
+how the nodes measure or upload their data.
+
+1. **Stopping MQTT no longer holds up the node for up to 15 seconds.** The
+   node stops MQTT before each FTP log upload and before the daily refresh
+   of its encryption library (and before a firmware update). While the MQTT
+   broker could not be reached, every such stop waited for the MQTT
+   library's own retry timer and held up the node for up to 15 seconds
+   (3 to 14 measured), during which the next measurement round and the
+   display had to wait. Counts and LoRaWAN were not affected. Now such a
+   stop takes well under a second (15 to 250 milliseconds on the test
+   node). With a reachable broker nothing changes. A firmware update that
+   starts exactly while MQTT is connecting still waits for that attempt to
+   end (normally up to about 20 seconds), but in the web server, without
+   holding up the measurements.
+2. **MQTT reconnects every 30 seconds, as before, but the node now does the
+   timing itself.** The MQTT library's automatic reconnect is switched off;
+   the node retries a lost or failed connection every 30 seconds while WiFi
+   is up, and at once when WiFi comes back. The retry does not depend on the
+   MQTT library reporting every disconnect, so a disconnect report lost
+   while memory is short cannot keep MQTT from reconnecting. On the Heltec WiFi
+   LoRa 32 V2 a retry also waits until no upload round is running, which
+   saves memory.
+3. **An FTP log upload and the daily refresh wait while MQTT is connecting.**
+   If MQTT is in the middle of connecting (normally up to 20 seconds against
+   a broker that does not answer), they wait for that to finish instead of
+   interrupting it, which would also have held up the node. Nothing else
+   waits for them meanwhile. The log says `upload due - waiting for MQTT to
+   finish connecting` or `PSA refresh: waiting for MQTT to finish
+   connecting`, and the status page shows `due, waiting for MQTT to finish
+   connecting`. With an upload interval of exactly a day (or 60, 120, 720
+   minutes), the upload and the daily refresh can come due within seconds
+   of each other on any day, so this mattered there.
+
+---
+
 ## V2.8.40 — A changed FTP upload interval applies at once, clearer FTP status
 
 For all boards. Only matters on nodes with the FTP log upload switched on.

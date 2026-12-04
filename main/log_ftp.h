@@ -32,6 +32,11 @@ void log_ftp_init(const char *chip_id, const config_t *cfg);
  *  FTP_SETTLE_MS (15 s) after WiFi and the clock become ready (readiness is
  *  sampled once per pass), so it normally does not start in the same pass
  *  as the GOT_IP MQTT reconnect.
+ *  V2.8.41: it also waits (up to 25 s) while MQTT is in the middle of a
+ *  connect attempt (mqtt_is_connecting()), because stopping MQTT then
+ *  blocks this task until the attempt ends; such a wait is not "busy"
+ *  (log_ftp_is_busy() stays false), so updates, LoRaWAN and upload rounds
+ *  never wait for it.
  *  No-op if not yet due. A due upload is put off (tried again next call)
  *  while the TX worker is busy, a LoRaWAN exchange is on air, (V2.8.38) a
  *  firmware update is in progress, or (V2.8.39) WiFi is not associated or has
@@ -66,6 +71,7 @@ typedef enum {
     LOG_FTP_NEXT_SCHEDULED = 0,   ///< due at next_due_ms (in 0s = now / settling)
     LOG_FTP_NEXT_WAIT_WIFI,       ///< due, waiting for WiFi with an IPv4 address
     LOG_FTP_NEXT_WAIT_CLOCK,      ///< due, waiting for the clock (NTP)
+    LOG_FTP_NEXT_WAIT_MQTT,       ///< V2.8.41: due, waiting for an MQTT connect attempt to end
     LOG_FTP_NEXT_PAUSED,          ///< paused by a firmware update until restart
     LOG_FTP_NEXT_NO_SERVER,       ///< FTP switched on, but no server set
 } log_ftp_next_t;

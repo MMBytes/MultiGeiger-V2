@@ -46,6 +46,7 @@
 #include "transmission.h"
 #endif
 #include "main_status.h"       // V2.8.39: main_services_suspended() re-checked in mqtt_init() (all boards)
+#include "mqtt_wait_rule.h"     // V2.8.41: mqtt_retry_due()
 #include "mqtt_discovery.h"
 #include "sysinfo.h"
 #include "veml7700.h"
@@ -63,6 +64,32 @@ static const char *TAG = "mqtt";
 static esp_mqtt_client_handle_t s_client = NULL;
 static const char *s_chip_id  = NULL;      // pointer borrowed from main.c
 static volatile bool s_connected = false;
+// V2.8.41: a connect attempt is running in the MQTT task — set on
+// MQTT_EVENT_BEFORE_CONNECT (esp-mqtt dispatches it right before the blocking
+// esp_transport_connect() + esp_mqtt_connect(), each up to the 10 s network
+// timeout) and also set by the main task right before it starts an attempt
+// (mqtt_init before esp_mqtt_client_start, kick_locked before
+// esp_mqtt_client_reconnect); cleared at the end of MQTT_EVENT_CONNECTED
+// (after the "online" and Home Assistant setup publishes), on
+// MQTT_EVENT_DISCONNECTED (every failed attempt ends in
+// esp_mqtt_abort_connection(), which sends it — except a transport
+// allocation failure, which ends the MQTT task without an event; the next
+// mqtt_stop() clears the flag then) and in mqtt_stop() (main or
+// httpd task). esp_mqtt_client_stop() waits without limit for the MQTT task,
+// which only notices the stop between steps, so a stop during an attempt
+// blocks its caller until the attempt ends. log_ftp_loop() and periodic.c's
+// PSA refresh read this to wait instead (mqtt_wait_rule.h). Written from
+// several tasks, read on the main task: seq-cst atomic.
+static bool s_connecting = false;
+// V2.8.41: uptime (ms) when the last connect attempt ended without a session
+// or the session dropped (MQTT_EVENT_DISCONNECTED), for mqtt_retry_poll()'s
+// 30 s cadence. Written by the DISCONNECTED handler — normally in the MQTT
+// task, but in whichever task's esp-mqtt call hit the error — read on the
+// main task (u32 atomic).
+static uint32_t s_last_attempt_end_ms = 0;
+// V2.8.41: uptime (ms) of mqtt_retry_poll()'s last kick (rate limit). Main task only.
+static uint32_t s_last_kick_ms = 0;
+#define MQTT_RETRY_INTERVAL_MS  30000   // V2.8.41: was reconnect_timeout_ms (V2.4.30)
 static volatile uint32_t s_publish_count = 0;
 static bool s_ha_discovery_enabled = false;   // V2.4.3: cached cfg->mqtt_ha_discovery
 
@@ -119,14 +146,26 @@ static char s_topic_avail[TOPIC_BUF_SZ];
 
 // --- Event handler ----------------------------------------------------------
 //
-// esp-mqtt callbacks run on a dedicated mqtt task — we keep work brief
-// (set flag, single publish). No locking needed: s_connected is a
-// single-byte bool, torn-tolerant on Xtensa.
+// esp-mqtt callbacks normally run on its dedicated mqtt task (a
+// DISCONNECTED for a failed write runs in whichever task's esp-mqtt call hit
+// the error) — we keep work brief (set flag, single publish). No locking
+// needed: s_connected is a single-byte bool, torn-tolerant on Xtensa; the
+// V2.8.41 values (s_connecting, s_last_attempt_end_ms) are atomics.
 static void on_mqtt_event(void *arg, esp_event_base_t base,
                           int32_t id, void *data) {
     (void)arg; (void)base;
     esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)data;
     switch ((esp_mqtt_event_id_t)id) {
+    case MQTT_EVENT_BEFORE_CONNECT:
+        __atomic_store_n(&s_connecting, true, __ATOMIC_SEQ_CST);   // V2.8.41
+        // V2.8.41: an attempt is starting, so there is no session now —
+        // whatever s_connected says (it can be stale after a lost
+        // DISCONNECTED event). Cleared here, in the MQTT task, because this
+        // handler is sequenced before this attempt's CONNECTED; clearing it
+        // on the main task after an accepted kick could overwrite CONNECTED's
+        // "true" if the main task were pre-empted for a whole connect.
+        s_connected = false;
+        break;
     case MQTT_EVENT_CONNECTED:
         s_connected = true;
         ESP_LOGI(TAG, "CONNECTED to broker");
@@ -155,9 +194,14 @@ static void on_mqtt_event(void *arg, esp_event_base_t base,
                           "%u of 6144 bytes never used",
                      (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
         }
+        // V2.8.41: the attempt ends here, after the setup publishes above.
+        __atomic_store_n(&s_connecting, false, __ATOMIC_SEQ_CST);
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
+        __atomic_store_n(&s_last_attempt_end_ms, (uint32_t)(esp_timer_get_time() / 1000),
+                         __ATOMIC_SEQ_CST);                              // V2.8.41
+        __atomic_store_n(&s_connecting, false, __ATOMIC_SEQ_CST);   // V2.8.41
         ESP_LOGW(TAG, "DISCONNECTED");
         break;
     case MQTT_EVENT_ERROR:
@@ -176,8 +220,9 @@ static void on_mqtt_event(void *arg, esp_event_base_t base,
         }
         break;
     default:
-        // PUBLISHED / SUBSCRIBED / DATA / BEFORE_CONNECT — not interesting
-        // for a publish-only client. Avoid log spam by ignoring.
+        // PUBLISHED / SUBSCRIBED / DATA — not interesting for a publish-only
+        // client. Avoid log spam by ignoring. (BEFORE_CONNECT is handled
+        // above since V2.8.41.)
         break;
     }
 }
@@ -303,7 +348,33 @@ void mqtt_init(const config_t *cfg, const char *chip_id) {
     // immediate reconnect from main.c's GOT_IP handler the instant STA
     // re-associates, so this slower timer only governs the broker-down-but-
     // WiFi-up case (e.g. broker host reboot), where 30 s is fine.
-    mc.network.reconnect_timeout_ms     = 30000;
+    // V2.8.41: the 30 s cadence now lives in mqtt_retry_poll() (main loop),
+    // with esp-mqtt's own auto-reconnect switched off. Reason: between
+    // attempts esp-mqtt's task sleeps reconnect_timeout_ms / 2 per wake-up
+    // (mqtt_client.c, MQTT_STATE_WAIT_RECONNECT), and esp_mqtt_client_stop()
+    // does not wake it — so with 30000 every mqtt_stop() while the broker was
+    // unreachable blocked its caller (the main task, for the FTP upload and
+    // the PSA refresh) for up to 15 s (bench 2026-12-04: 3-14 s). With auto-
+    // reconnect off that sleep only leaves WAIT_RECONNECT on RECONNECT_BIT
+    // (esp_mqtt_client_reconnect()), so a short value costs an idle wake-up,
+    // not a connect attempt, and bounds a stop there to ~0.25 s. Every attempt
+    // now starts on the main task (mqtt_init, mqtt_kick_reconnect,
+    // mqtt_retry_poll), so the s_connecting flag is stored before
+    // esp_mqtt_client_start() / before RECONNECT_BIT is set, i.e. before the
+    // MQTT task can begin the attempt on either core. Remaining races with
+    // the event handler are microseconds wide: a flag stuck at true is
+    // bounded by the 25 s caps; a flag read as false just as an attempt
+    // begins would let one stop wait for the rest of that attempt.
+    // Depends on esp-mqtt 1.1.0's WAIT_RECONNECT loop (mqtt_client.c): re-read
+    // it whenever the component is upgraded.
+    // esp-mqtt prints "Client force reconnect requested" at INFO on every
+    // esp_mqtt_client_reconnect() call, before checking its state, and the
+    // retry now calls it every 30 s even while connected (refused there, see
+    // kick_locked). Keep its INFO lines (that and similar status noise) out of
+    // the node log; its warnings and errors still show.
+    esp_log_level_set("mqtt_client", ESP_LOG_WARN);
+    mc.network.disable_auto_reconnect   = true;
+    mc.network.reconnect_timeout_ms     = 500;
     // V2.8.34: esp-mqtt's default task priority is 5, above the main task; a
     // TLS reconnect is ~1 s of handshake CPU. See task_prio.h.
     mc.task.priority                    = TASK_PRIO_MQTT;
@@ -420,11 +491,16 @@ void mqtt_init(const config_t *cfg, const char *chip_id) {
         return;
     }
 
+    // V2.8.41: the task goes straight into a connect attempt; mark it here,
+    // before esp_mqtt_client_start() creates the MQTT task, so a check of
+    // mqtt_is_connecting() right after this call already sees it.
+    __atomic_store_n(&s_connecting, true, __ATOMIC_SEQ_CST);
     r = esp_mqtt_client_start(s_client);
     if (r != ESP_OK) {
         ESP_LOGE(TAG, "client_start failed: %s", esp_err_to_name(r));
         esp_mqtt_client_destroy(s_client);
         s_client = NULL;
+        __atomic_store_n(&s_connecting, false, __ATOMIC_SEQ_CST);   // V2.8.41
         if (s_state_mux) xSemaphoreGive(s_state_mux);
         return;
     }
@@ -714,21 +790,69 @@ uint32_t mqtt_publish_count(void) {
 
 // V2.4.30: force an immediate reconnect attempt. Called from main.c's GOT_IP
 // handler so a WiFi re-association (router reboot, channel hop, roam)
-// reconnects MQTT promptly instead of idling up to reconnect_timeout_ms (30 s)
-// for esp-mqtt's internal retry timer to fire. Without this, after a router
+// reconnects MQTT promptly instead of waiting for the next retry (up to
+// V2.8.40 esp-mqtt's internal 30 s timer, since V2.8.41 mqtt_retry_poll's
+// 30 s cadence). Without this, after a router
 // reboot STA can hold a valid IP for ~10 s while the broker connection sits
 // dormant (observed 2026-05-29: GOT_IP at 00:18:59, MQTT reconnect at 00:19:10).
 //
 // esp_mqtt_client_reconnect() returns ESP_FAIL when the client is already
 // connected/connecting (its "invalid state") — exactly when we want to do
-// nothing — so we gate on s_connected and don't bother checking the return.
+// nothing. (Up to V2.8.40 we gated on s_connected and ignored the return;
+// since V2.8.41 kick_locked() below relies on that refusal instead and
+// checks the return, see there.)
 // Mux-guarded against mqtt_stop()'s teardown for the same TOCTOU reason as
 // mqtt_publish_state (s_client could be destroyed between the check and use).
+// V2.8.41: with esp-mqtt's auto-reconnect off (see mqtt_init), this is the
+// only way a dropped or failed client connects again. Caller holds s_state_mux.
+// Deliberately NOT gated on s_connected / s_connecting: those are kept by
+// MQTT_EVENT_* deliveries, and esp-mqtt drops an event silently if posting it
+// fails (esp_mqtt_dispatch_event() ignores esp_event_post_to()'s result, e.g.
+// when the event copy cannot be allocated), so a stale flag must never stop
+// the retry (2026-12-04 review, finding 1). The real guard is esp-mqtt itself:
+// esp_mqtt_client_reconnect() is accepted only in MQTT_STATE_WAIT_RECONNECT
+// (no session, no attempt running) and refused in every other state.
+// s_connecting is set BEFORE asking, so mqtt_is_connecting() is true from the
+// moment the MQTT task can start the attempt (it is set before RECONNECT_BIT
+// is). If esp-mqtt accepts, the client was not connected whatever s_connected
+// said (the attempt's BEFORE_CONNECT handler clears it); if it refuses, the
+// flag goes back to its earlier value (a refusal while an attempt runs must
+// not clear that attempt's flag).
+static void kick_locked(void) {
+    if (!s_client) return;
+    const bool was_connecting = __atomic_load_n(&s_connecting, __ATOMIC_SEQ_CST);
+    // Store only when it was false: if it was true, writing true again could
+    // overwrite a "false" the CONNECTED handler stored in between (dual-core)
+    // and leave the flag stuck while connected.
+    if (!was_connecting) __atomic_store_n(&s_connecting, true, __ATOMIC_SEQ_CST);
+    if (esp_mqtt_client_reconnect(s_client) != ESP_OK && !was_connecting) {
+        __atomic_store_n(&s_connecting, false, __ATOMIC_SEQ_CST);
+    }
+    // Accepted: the attempt's MQTT_EVENT_BEFORE_CONNECT clears a stale
+    // s_connected (see on_mqtt_event).
+}
+
 void mqtt_kick_reconnect(void) {
     if (s_state_mux) xSemaphoreTake(s_state_mux, portMAX_DELAY);
-    if (s_client && !s_connected) {
-        esp_mqtt_client_reconnect(s_client);
-    }
+    kick_locked();
+    if (s_state_mux) xSemaphoreGive(s_state_mux);
+}
+
+void mqtt_retry_poll(uint32_t now_ms) {
+    // V2.8.41: the 30 s retry that esp-mqtt's auto-reconnect used to do: at
+    // most one kick per MQTT_RETRY_INTERVAL_MS, and not within that interval
+    // after the last failed attempt / dropped session. Flag-independent (see
+    // kick_locked): while connected the kick is simply refused by esp-mqtt,
+    // so a lost DISCONNECTED event costs at most one interval. The caller
+    // (main.c) applies the gates (WiFi up, not suspended, no FTP upload
+    // imminent, TX idle on PSRAM-less boards).
+    if (!s_client) return;
+    const uint32_t ended = __atomic_load_n(&s_last_attempt_end_ms, __ATOMIC_SEQ_CST);
+    if (!mqtt_retry_due(now_ms, ended, MQTT_RETRY_INTERVAL_MS)) return;
+    if (!mqtt_retry_due(now_ms, s_last_kick_ms, MQTT_RETRY_INTERVAL_MS)) return;
+    s_last_kick_ms = now_ms;
+    if (s_state_mux) xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    kick_locked();
     if (s_state_mux) xSemaphoreGive(s_state_mux);
 }
 
@@ -748,6 +872,7 @@ void mqtt_stop(void) {
         // covers the "OTA failed after teardown, want MQTT back" case.
         s_initialized = false;
         s_connected   = false;
+        __atomic_store_n(&s_connecting, false, __ATOMIC_SEQ_CST);   // V2.8.41
         ESP_LOGI(TAG, "stop: no client to stop (already idle)");
         if (s_state_mux) xSemaphoreGive(s_state_mux);
         return;
@@ -761,12 +886,17 @@ void mqtt_stop(void) {
     s_client      = NULL;
     s_connected   = false;
     s_initialized = false;
+    __atomic_store_n(&s_connecting, false, __ATOMIC_SEQ_CST);   // V2.8.41: no client, no attempt
     ESP_LOGI(TAG, "stop: client destroyed");
     if (s_state_mux) xSemaphoreGive(s_state_mux);
 }
 
 bool mqtt_is_initialized(void) {
     return s_initialized;
+}
+
+bool mqtt_is_connecting(void) {
+    return __atomic_load_n(&s_connecting, __ATOMIC_SEQ_CST);
 }
 
 const char *mqtt_config_error(void) {

@@ -48,6 +48,7 @@
 #include "lorawan_mac.h"     // V2.8.23: MAC commands + answers in plain words
 #include "radio_turn_rule.h" // V2.8.15: rt_lorawan/ftps/tx_round_may_start
 #include "ftp_due_rule.h"    // V2.8.39: ftp_due_reached / ftp_due_fresh
+#include "mqtt_wait_rule.h"  // V2.8.41: mqtt_wait_step / mqtt_retry_due
 #include "osm_retry_rule.h"  // V2.8.35: osm_may_retry (openSenseMap time budget)
 #include "tx_rc.h"           // V2.8.35: send result codes + round-log classification
 #include "env_api.h"         // env_api_format (/api/env wire contract; parse follows)
@@ -1047,6 +1048,62 @@ static int test_ftp_due_rule(void) {
     const uint32_t last = 0u - h;
     EXPECT_TRUE(ftp_due_rebase(last + 60u * 60000u, 60u, 120u) == last + 2u * h);
     EXPECT_TRUE(!ftp_due_reached(last + 90u * 60000u, ftp_due_rebase(last + h, 60u, 120u)));
+    return 1;
+}
+
+// V2.8.41 "wait while MQTT is connecting" (FTP upload, PSA refresh) and the
+// 30 s retry check.
+static int test_mqtt_wait_rule(void) {
+    mqtt_wait_t w = {0};
+    bool started = false;
+    const uint32_t cap = 25000u;
+    // Not connecting: go ahead, no wait.
+    EXPECT_TRUE(mqtt_wait_step(&w, false, 1000u, cap, &started) == MQTT_WAIT_NO);
+    EXPECT_TRUE(!started && !w.active);
+    // Connecting: hold, and the first call starts the wait.
+    EXPECT_TRUE(mqtt_wait_step(&w, true, 2000u, cap, &started) == MQTT_WAIT_HOLD);
+    EXPECT_TRUE(started);
+    // Checked every second: hold up to the cap, then capped, and it stays
+    // capped (no fresh wait) while the caller keeps checking.
+    uint32_t t = 2000u;
+    for (int i = 0; i < 24; i++) {
+        t += 1000u;
+        EXPECT_TRUE(mqtt_wait_step(&w, true, t, cap, &started) == MQTT_WAIT_HOLD);
+        EXPECT_TRUE(!started);
+    }
+    t += 1000u;                                       // 25 s after the start
+    EXPECT_TRUE(mqtt_wait_step(&w, true, t, cap, &started) == MQTT_WAIT_CAPPED);
+    t += 1000u;
+    EXPECT_TRUE(mqtt_wait_step(&w, true, t, cap, &started) == MQTT_WAIT_CAPPED);
+    // Interrupted (not checked for 10 s, e.g. held by another gate), then a
+    // new attempt: a fresh wait, not the old used-up cap (review finding 4).
+    t += 10000u;
+    EXPECT_TRUE(mqtt_wait_step(&w, true, t, cap, &started) == MQTT_WAIT_HOLD);
+    EXPECT_TRUE(started);
+    // Attempt over: go ahead, wait cleared.
+    EXPECT_TRUE(mqtt_wait_step(&w, false, t + 1000u, cap, &started) == MQTT_WAIT_NO);
+    EXPECT_TRUE(!w.active);
+    // NULL "started" is allowed.
+    EXPECT_TRUE(mqtt_wait_step(&w, true, t + 2000u, cap, NULL) == MQTT_WAIT_HOLD);
+    // Retry check: 30 s after the reference (unsigned; up to 60 s ahead = not yet).
+    EXPECT_TRUE(!mqtt_retry_due(1000u, 1000u, 30000u));
+    EXPECT_TRUE(!mqtt_retry_due(30999u, 1000u, 30000u));
+    EXPECT_TRUE(mqtt_retry_due(31000u, 1000u, 30000u));
+    // Reference stored just after the caller read the time (review finding
+    // 3): "not yet", not ~49 days.
+    EXPECT_TRUE(!mqtt_retry_due(1000u, 1005u, 30000u));
+    // Across the uptime wrap.
+    EXPECT_TRUE(mqtt_retry_due(29000u, 0xFFFFFFFFu - 999u, 30000u));
+    // A reference of any age is due — also older than ~24.9 days, the
+    // half-range a signed difference got wrong (review B1: a node connected
+    // for a month froze its retry).
+    EXPECT_TRUE(mqtt_retry_due(0x80000000u, 0u, 30000u));
+    EXPECT_TRUE(mqtt_retry_due(0xC0000000u, 0u, 30000u));
+    EXPECT_TRUE(mqtt_retry_due(0xFFFF0000u, 0u, 30000u));
+    // Up to 60 s ahead counts as "just happened"; beyond that it is old.
+    EXPECT_TRUE(!mqtt_retry_due(1000u, 61000u, 30000u));       // 60000 ahead
+    EXPECT_TRUE(mqtt_retry_due(1000u, 61001u, 30000u));        // 60001 ahead: old
+    EXPECT_TRUE(mqtt_retry_due(1000u, 61002u, 30000u));
     return 1;
 }
 
@@ -5249,6 +5306,7 @@ int main(int argc, char **argv) {
     RUN(test_lw_boot_line_variants);
     RUN(test_radio_turn_rule);
     RUN(test_ftp_due_rule);
+    RUN(test_mqtt_wait_rule);
     RUN(test_osm_may_retry);
     RUN(test_tx_rc_classification);
 

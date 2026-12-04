@@ -2081,10 +2081,11 @@ void app_main(void) {
             // consumer at the bottom of this loop for the why.
             s_arp_after_reconnect_pending = true;
             // V2.4.30: nudge esp-mqtt to reconnect immediately on this
-            // (re)association instead of waiting up to reconnect_timeout_ms
-            // (30 s) for its internal retry timer. No-op on the first GOT_IP
-            // (client not yet inited — mqtt_init runs later this iteration)
-            // and when already connected. Closes the ~10 s tail-lag seen
+            // (re)association instead of waiting for the next 30 s retry
+            // (V2.8.41: mqtt_retry_poll below; esp-mqtt's own auto-reconnect is
+            // off). No-op on the first GOT_IP (client not yet inited —
+            // mqtt_init runs later this iteration) and refused by esp-mqtt
+            // while connected or mid attempt. Closes the ~10 s tail-lag seen
             // after a router reboot where STA held an IP but MQTT sat idle.
             mqtt_kick_reconnect();
 #if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
@@ -2214,6 +2215,22 @@ void app_main(void) {
            ) {
             ESP_LOGI(TAG, "STA has IP + clock sane — starting MQTT client");
             mqtt_init(&g_cfg, g_chip_id);
+        }
+
+        // V2.8.41: esp-mqtt's auto-reconnect is off (see mqtt_init); retry a
+        // dropped or failed connection from here every 30 s, under the same
+        // gates as the start above (no clock check: an existing client does
+        // not need one) plus WiFi up now (n_got_ip only counts up, and an
+        // attempt without WiFi just churns a TLS context, the V2.4.30 concern
+        // on the Heltec V2). The GOT_IP block above still kicks at once on a
+        // re-association.
+        if (mqtt_is_initialized() && !main_services_suspended() &&
+            n_got_ip > 0 && wifi_up() && !log_ftp_imminent()
+#if !HAL_HAS_PSRAM
+            && tx_is_idle()
+#endif
+           ) {
+            mqtt_retry_poll((uint32_t)(esp_timer_get_time() / 1000));
         }
 
         // V2.4.15: bring up syslog UDP client once STA has IP. No NTP gate

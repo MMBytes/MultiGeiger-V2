@@ -1401,6 +1401,7 @@ static void format_uploads(char *out, size_t sz) {
         switch (f.next_state) {
             case LOG_FTP_NEXT_WAIT_WIFI:  next_txt = "due, waiting for WiFi"; break;
             case LOG_FTP_NEXT_WAIT_CLOCK: next_txt = "due, waiting for the clock (NTP)"; break;
+            case LOG_FTP_NEXT_WAIT_MQTT:  next_txt = "due, waiting for MQTT to finish connecting"; break;
             case LOG_FTP_NEXT_PAUSED:     next_txt = "paused until restart (firmware update)"; break;
             case LOG_FTP_NEXT_NO_SERVER:  next_txt = "none (no server set)"; break;
             case LOG_FTP_NEXT_SCHEDULED:  default: break;

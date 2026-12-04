@@ -18,7 +18,8 @@
 #include "log_ftp.h"           // log_ftp_note_psa_refreshed (resets FTP-side OOM counter)
 #include "net_arp.h"           // net_arp_send_gratuitous
 #include "transmission.h"      // tx_is_idle
-#include "mqtt.h"              // mqtt_is_initialized / mqtt_stop (V2.4.31)
+#include "mqtt.h"              // mqtt_is_initialized / mqtt_stop (V2.4.31), mqtt_is_connecting (V2.8.41)
+#include "mqtt_wait_rule.h"    // mqtt_wait_step (V2.8.41)
 #include "main_status.h"       // main_ota_in_progress (V2.8.5)
 
 static const char *TAG = "periodic";
@@ -79,6 +80,34 @@ void periodic_loop(uint32_t now_ms) {
     if (main_ota_in_progress()) {
         return;
     }
+
+    // V2.8.41: don't stop MQTT in the middle of a connect attempt. The stop
+    // below (esp_mqtt_client_stop) waits without limit for the MQTT task,
+    // which only notices it between steps, so a running attempt — normally up
+    // to the 10 s network timeout per step, e.g. while the broker is
+    // unreachable and the node's own 30 s retry is in an attempt — would block
+    // this main task until it ended. Retry next tick instead, like the busy
+    // cases above; capped at 25 s (normally at most two 10 s timeouts per
+    // attempt: connect, then CONNACK) so a stuck flag cannot hold the refresh
+    // off. Same rule as the FTP upload (mqtt_wait_rule.h): an interrupted
+    // wait — e.g. the TX-busy return above held the refresh for a while —
+    // starts afresh instead of finding its cap used up.
+    static mqtt_wait_t s_mqtt_wait = {0};
+    static bool        s_mqtt_held = false;   // last pass was a HOLD (log the cap once)
+    if (mqtt_is_initialized()) {
+        bool started = false;
+        const mqtt_wait_result_t mw =
+            mqtt_wait_step(&s_mqtt_wait, mqtt_is_connecting(), now_ms, 25000, &started);
+        if (mw == MQTT_WAIT_HOLD) {
+            if (started) ESP_LOGI(TAG, "PSA refresh: waiting for MQTT to finish connecting");
+            s_mqtt_held = true;
+            return;
+        }
+        if (mw == MQTT_WAIT_CAPPED && s_mqtt_held) {
+            ESP_LOGW(TAG, "PSA refresh: MQTT still connecting after 25 s - refreshing anyway");
+        }
+    }
+    s_mqtt_held = false;
 
     // V2.4.31: stop the persistent MQTT client BEFORE freeing PSA.
     //

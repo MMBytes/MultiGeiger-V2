@@ -26,7 +26,12 @@ void log_ftp_init(const char *chip_id, const config_t *cfg);
  *  With FTP on at boot, the first upload fires one full interval after boot
  *  (log_ftp_init(), from the interval saved at boot), then every
  *  cfg->ftp_interval_min minutes (60 if unset), counted from each first
- *  attempt; an interval saved later takes effect from the next attempt.
+ *  attempt. V2.8.40: an interval saved later applies at once (the next due
+ *  time is re-based to last attempt + new interval); FTP on with no server
+ *  set is treated like FTP off (logged once); and an upload waits
+ *  FTP_SETTLE_MS (15 s) after WiFi and the clock become ready (readiness is
+ *  sampled once per pass), so it normally does not start in the same pass
+ *  as the GOT_IP MQTT reconnect.
  *  No-op if not yet due. A due upload is put off (tried again next call)
  *  while the TX worker is busy, a LoRaWAN exchange is on air, (V2.8.38) a
  *  firmware update is in progress, or (V2.8.39) WiFi is not associated or has
@@ -54,12 +59,24 @@ void log_ftp_loop(uint32_t now_ms);
  *  uptime-ms when the next regular upload is scheduled — caller subtracts
  *  current uptime to display "next in X seconds".
  */
+/** @brief What the next upload is waiting for (V2.8.40). The status page
+ *  shows this instead of a "next in 0s" that never moves while an upload
+ *  waits, after a failed firmware update, or without a server. */
+typedef enum {
+    LOG_FTP_NEXT_SCHEDULED = 0,   ///< due at next_due_ms (in 0s = now / settling)
+    LOG_FTP_NEXT_WAIT_WIFI,       ///< due, waiting for WiFi with an IPv4 address
+    LOG_FTP_NEXT_WAIT_CLOCK,      ///< due, waiting for the clock (NTP)
+    LOG_FTP_NEXT_PAUSED,          ///< paused by a firmware update until restart
+    LOG_FTP_NEXT_NO_SERVER,       ///< FTP switched on, but no server set
+} log_ftp_next_t;
+
 typedef struct {
     bool     have_last;
     bool     last_ok;
     int64_t  last_at;
     uint32_t last_bytes;
     uint32_t next_due_ms;
+    log_ftp_next_t next_state;    ///< V2.8.40: see log_ftp_next_t
 } log_ftp_stats_t;
 
 /** @brief Read the current FTP stats snapshot. Safe from any task. */
@@ -74,7 +91,9 @@ void log_ftp_get_stats(log_ftp_stats_t *out);
  *  ~180 ms later. Computes uptime internally; safe from the main task.
  *  V2.8.39: also true for the whole time a due upload waits for WiFi or the
  *  clock; the MQTT start needs both of those itself, so it then comes up
- *  right after the upload instead of just before it.
+ *  right after the upload instead of just before it. V2.8.40: true during
+ *  the 15 s settle too (no start-then-stop of MQTT), and always false with
+ *  no server set.
  */
 bool log_ftp_imminent(void);
 

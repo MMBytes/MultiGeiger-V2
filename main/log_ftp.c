@@ -78,6 +78,11 @@ static const char *TAG = "ftp";
 #define FTP_QUIT_TIMEOUT_MS   2000
 #define FTP_RETRY_COUNT       4         // retries after a failed first attempt
 #define FTP_RETRY_DELAY_MS    180000    // 3 min between retries (> one TX cycle)
+// V2.8.40: after WiFi (with IPv4) and the clock become ready, wait this long
+// before an upload: MQTT, kicked to reconnect on GOT_IP, is normally connected by then
+// (so the FTP prep's mqtt_stop() is a quick clean DISCONNECT instead of
+// waiting out a TLS connect), and the deferred gratuitous ARP has gone out.
+#define FTP_SETTLE_MS         15000
 
 // V2.3.15: when this many consecutive uploads see -141 (PSA OOM), tear down
 // and re-initialise the PSA crypto subsystem to clear leaked slots. Threshold
@@ -113,6 +118,24 @@ static bool            s_ftps_busy      = false;
 // upload can't fire mid-flash. Survives until reboot — both successful OTA
 // (new firmware boots fresh) and failed OTA (user reboots manually) reset.
 static bool            s_paused         = false;
+// V2.8.40: the interval (min) s_next_upload_ms was computed with, so a
+// changed /config interval can be re-based at once (ftp_due_rebase()).
+static uint32_t        s_interval_min_used = 60;
+// V2.8.40: WiFi (with IPv4) and the clock ready, and since then settled for
+// FTP_SETTLE_MS. Tracked on every log_ftp_loop() pass while FTP is on (not
+// only when an upload is due), so only an upload right after a (re)connect
+// waits; a flag rather than a stored difference, so an uptime wrap cannot
+// re-open the settle window. Main task only.
+static bool            s_ready          = false;
+static bool            s_settled        = false;
+static uint32_t        s_ready_since_ms = 0;
+// V2.8.40: "on but no server" logged once, not every pass. Main task only.
+static bool            s_no_server_logged = false;
+// Why a due upload is waiting (V2.8.39), so the wait is logged when it starts
+// and when its reason changes, not on every main-loop pass. Written by the
+// main task; V2.8.40: also read (one enum, torn-free) by log_ftp_get_stats().
+typedef enum { FTP_WAIT_NONE = 0, FTP_WAIT_WIFI, FTP_WAIT_CLOCK } ftp_wait_t;
+static ftp_wait_t     s_wait_reason    = FTP_WAIT_NONE;
 
 // Public stats — populated at end of each upload attempt by the main task
 // (FTPS runs on main, see [[feedback_main_task_runs_ftps_not_worker.md]]);
@@ -139,6 +162,13 @@ void log_ftp_get_stats(log_ftp_stats_t *out) {
     out->last_bytes  = s_last_bytes;
     portEXIT_CRITICAL(&s_stats_mux);
     out->next_due_ms = s_next_upload_ms;   // u32 — torn-tolerant, no lock
+    // V2.8.40: what the next upload waits for. Plain reads of main-task state
+    // (byte / enum, torn-free); a value one pass old is fine for a page.
+    if (s_paused)                                   out->next_state = LOG_FTP_NEXT_PAUSED;
+    else if (s_cfg && s_cfg->ftp_host[0] == 0)      out->next_state = LOG_FTP_NEXT_NO_SERVER;
+    else if (s_wait_reason == FTP_WAIT_WIFI)        out->next_state = LOG_FTP_NEXT_WAIT_WIFI;
+    else if (s_wait_reason == FTP_WAIT_CLOCK)       out->next_state = LOG_FTP_NEXT_WAIT_CLOCK;
+    else                                            out->next_state = LOG_FTP_NEXT_SCHEDULED;
 }
 
 // V2.4.13: see header for rationale. One-line setter, no locking required —
@@ -159,7 +189,10 @@ void log_ftp_pause(void) {
 // MQTT gets started + connected + discovery-published only to be torn down
 // ~180 ms later by the FTP prep. See the gate at main.c's MQTT (re)start.
 bool log_ftp_imminent(void) {
-    if (!s_cfg || !s_cfg->ftp_enabled || s_paused) return false;
+    // V2.8.40: no server = nothing will be uploaded (log_ftp_loop() treats it
+    // like FTP off and holds the due time at "now"), so never "imminent" —
+    // otherwise main.c would hold the MQTT start back for good.
+    if (!s_cfg || !s_cfg->ftp_enabled || s_cfg->ftp_host[0] == 0 || s_paused) return false;
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     bool is_scheduled = ftp_due_reached(now_ms, s_next_upload_ms);
     bool is_retry     = (!is_scheduled && s_retry_count > 0 &&
@@ -198,11 +231,6 @@ static bool wifi_up_ftp(void) {
 // being attempted (see log_ftp_loop()), another way for a due time to sit
 // still. Pulling a due time that has passed up to "now" keeps it exactly as
 // due and keeps the difference small.
-// Why a due upload is waiting (V2.8.39), so the wait is logged when it starts
-// and when its reason changes, not on every main-loop pass. Main task only.
-typedef enum { FTP_WAIT_NONE = 0, FTP_WAIT_WIFI, FTP_WAIT_CLOCK } ftp_wait_t;
-static ftp_wait_t s_wait_reason = FTP_WAIT_NONE;
-
 static void keep_due_times_fresh(uint32_t now_ms) {
     s_next_upload_ms = ftp_due_fresh(now_ms, s_next_upload_ms);
     if (s_retry_count > 0) s_retry_ms = ftp_due_fresh(now_ms, s_retry_ms);
@@ -1191,6 +1219,7 @@ void log_ftp_init(const char *chip_id, const config_t *cfg) {
     // subsequent uploads. Previously hardcoded to 1 h regardless of config.
     uint32_t interval_min = (cfg && cfg->ftp_interval_min >= 1) ? cfg->ftp_interval_min : 60;
     s_next_upload_ms  = interval_min * 60000UL;
+    s_interval_min_used = interval_min;   // V2.8.40: base for ftp_due_rebase()
 }
 
 void log_ftp_loop(uint32_t now_ms) {
@@ -1205,18 +1234,68 @@ void log_ftp_loop(uint32_t now_ms) {
     // upload state.
 
     if (!s_cfg) return;
-    if (!s_cfg->ftp_enabled) {
+    const uint32_t interval_min = (s_cfg->ftp_interval_min >= 1) ? s_cfg->ftp_interval_min : 60;
+
+    // V2.8.40: FTP on but no server set = nothing to upload to: treat it like
+    // FTP off (no MQTT stop, no "upload failed" plus retries every interval as
+    // up to V2.8.39 — since V2.8.39 even right at the save), logged once.
+    const bool no_server = (s_cfg->ftp_host[0] == 0);
+    if (!s_cfg->ftp_enabled || no_server) {
+        if (s_cfg->ftp_enabled) {
+            if (!s_no_server_logged) {
+                ESP_LOGW(TAG, "FTP log upload is on, but no server is set - nothing is uploaded");
+                s_no_server_logged = true;
+            }
+        } else {
+            s_no_server_logged = false;
+        }
         // V2.8.39: while FTP is off, keep the due time at "now" and drop any
         // retries left over from before. Switching FTP on in /config (applied
         // without a restart) then uploads at once, as soon as WiFi and the
         // clock are ready — whatever the uptime — instead of at the due time
         // set at boot, or ~25 days late after a 32-bit wrap (see
         // keep_due_times_fresh()).
-        s_next_upload_ms = now_ms;
-        s_retry_count    = 0;
-        s_retry_ms       = 0;
-        s_wait_reason    = FTP_WAIT_NONE;   // a wait cut short by switching off
+        s_next_upload_ms    = now_ms;
+        s_retry_count       = 0;
+        s_retry_ms          = 0;
+        s_wait_reason       = FTP_WAIT_NONE;   // a wait cut short by switching off
+        s_interval_min_used = interval_min;    // V2.8.40: nothing to re-base on switch-on
+        s_ready             = false;           // V2.8.40: settle again after switch-on
+        s_settled           = false;
         return;
+    }
+    s_no_server_logged = false;
+
+    // V2.8.40: a changed interval applies at once: re-base the due time from
+    // "last attempt + old interval" to "last attempt + new interval" (a result
+    // that has passed reads as due). Up to V2.8.39 it applied only from the
+    // next upload, so 1440 -> 60 min could leave the next one a day away.
+    // Only a due time not yet reached is re-based: an upload that is already
+    // due stays due — switching FTP on (due held at "now" while off, and the
+    // same save may change the interval) and an upload waiting for WiFi /
+    // the clock / the settle (held at "now" by keep_due_times_fresh()).
+    if (interval_min != s_interval_min_used) {
+        if (!ftp_due_reached(now_ms, s_next_upload_ms)) {
+            s_next_upload_ms = ftp_due_rebase(s_next_upload_ms, s_interval_min_used, interval_min);
+            ESP_LOGI(TAG, "upload interval changed from %lu to %lu min - next upload rescheduled",
+                     (unsigned long)s_interval_min_used, (unsigned long)interval_min);
+        }
+        s_interval_min_used = interval_min;
+    }
+
+    // V2.8.40: track readiness (WiFi with IPv4 + clock) on every pass, so the
+    // settle below only holds an upload right after a (re)connect — not every
+    // upload, which a check made only when due would do.
+    const bool wifi_ok  = wifi_up_ftp();
+    const bool clock_ok = ntp_time_valid();
+    if (!wifi_ok || !clock_ok) {
+        s_ready   = false;
+        s_settled = false;
+    } else if (!s_ready) {
+        s_ready          = true;
+        s_ready_since_ms = now_ms;
+    } else if (!s_settled && (uint32_t)(now_ms - s_ready_since_ms) >= FTP_SETTLE_MS) {
+        s_settled = true;
     }
 
     bool is_scheduled = ftp_due_reached(now_ms, s_next_upload_ms);
@@ -1244,20 +1323,27 @@ void log_ftp_loop(uint32_t now_ms) {
     // its reason changes (WiFi, then the clock), and goes as soon as both are
     // back. The checks in do_ftp_upload() stay as the safety net for WiFi
     // dropping in between.
-    {
-        const bool wifi_ok  = wifi_up_ftp();
-        const bool clock_ok = ntp_time_valid();
-        if (!wifi_ok || !clock_ok) {
-            const ftp_wait_t why = !wifi_ok ? FTP_WAIT_WIFI : FTP_WAIT_CLOCK;
-            if (why != s_wait_reason) {
-                ESP_LOGI(TAG, "upload due - waiting for %s",
-                         why == FTP_WAIT_WIFI ? "WiFi" : "the clock (NTP)");
-                s_wait_reason = why;
-            }
-            keep_due_times_fresh(now_ms);
-            return;
+    if (!wifi_ok || !clock_ok) {
+        const ftp_wait_t why = !wifi_ok ? FTP_WAIT_WIFI : FTP_WAIT_CLOCK;
+        if (why != s_wait_reason) {
+            ESP_LOGI(TAG, "upload due - waiting for %s",
+                     why == FTP_WAIT_WIFI ? "WiFi" : "the clock (NTP)");
+            s_wait_reason = why;
         }
-        s_wait_reason = FTP_WAIT_NONE;
+        keep_due_times_fresh(now_ms);
+        return;
+    }
+    s_wait_reason = FTP_WAIT_NONE;
+
+    // V2.8.40: and let a fresh (re)connect settle for FTP_SETTLE_MS first. On
+    // the GOT_IP pass main.c kicks MQTT to reconnect; an upload in the same
+    // pass would stop that client in the middle of its TLS connect, and
+    // esp_mqtt_client_stop() waits for the connect attempt (up to its network
+    // timeout, ~10 s) with this task blocked. After the settle MQTT is up (a
+    // quick clean stop) and the deferred gratuitous ARP has been sent.
+    if (!s_settled) {
+        keep_due_times_fresh(now_ms);
+        return;
     }
 
     // Don't run while the TX worker is busy — FTP + TLS POSTs competing for
@@ -1288,9 +1374,8 @@ void log_ftp_loop(uint32_t now_ms) {
         // Advance the regular schedule from this attempt — interval counts from
         // first try, not from retries. Also clears any stale retry state from
         // the previous interval (whether it eventually succeeded or not).
-        uint32_t interval_min = s_cfg->ftp_interval_min;
-        if (interval_min < 1) interval_min = 60;
         s_next_upload_ms = now_ms + interval_min * 60000UL;
+        s_interval_min_used = interval_min;   // V2.8.40
         s_retry_count    = 0;
         s_retry_ms       = 0;
     } else {

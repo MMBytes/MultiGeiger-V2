@@ -26,8 +26,8 @@ static inline bool ftp_due_reached(uint32_t now_ms, uint32_t due_ms) {
 
 /** @brief @p due_ms, or @p now_ms if @p due_ms has already passed.
  *
- *  Call it for a due time that is waiting (FTP off, or a due upload held back
- *  until WiFi and the clock are ready). Applied at least once every ~24.9
+ *  Call it for a due time that is waiting (FTP off or no server set, or a due
+ *  upload held back until WiFi and the clock are ready and settled). Applied at least once every ~24.9
  *  days — log_ftp_loop() applies it on every pass while either wait lasts —
  *  it keeps ftp_due_reached() right across any number of uptime wraps. (The
  *  other holds — TX round, LoRaWAN, OTA, paused — are short or end in a
@@ -35,4 +35,21 @@ static inline bool ftp_due_reached(uint32_t now_ms, uint32_t due_ms) {
  */
 static inline uint32_t ftp_due_fresh(uint32_t now_ms, uint32_t due_ms) {
     return (int32_t)(now_ms - due_ms) > 0 ? now_ms : due_ms;
+}
+
+/** @brief Re-base a due time computed with @p old_min onto @p new_min
+ *         (V2.8.40): "last attempt + old interval" becomes "last attempt +
+ *         new interval".
+ *
+ *  So a changed upload interval applies at once instead of after the next
+ *  upload (1440 -> 60 min used to leave the next upload up to a day away).
+ *  A result that has already passed simply reads as due. Wrap-safe: plain
+ *  uint32_t arithmetic, and both intervals are at most 10090 min (~7 days,
+ *  config_fields.def), far below the ~24.9-day limit of ftp_due_reached().
+ *  Call it only for a due time not yet reached: one that is already due
+ *  (or held at "now" by ftp_due_fresh(), where the last attempt is no
+ *  longer known) must stay due — log_ftp_loop() checks that first.
+ */
+static inline uint32_t ftp_due_rebase(uint32_t due_ms, uint32_t old_min, uint32_t new_min) {
+    return due_ms - old_min * 60000u + new_min * 60000u;
 }

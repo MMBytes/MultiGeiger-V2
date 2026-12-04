@@ -1393,6 +1393,18 @@ static void format_uploads(char *out, size_t sz) {
         else if (rs < 3600)  snprintf(next_buf, sizeof(next_buf), "in %ldm %lds", rs / 60, rs % 60);
         else if (rs < 86400) snprintf(next_buf, sizeof(next_buf), "in %ldh %ldm", rs / 3600, (rs / 60) % 60);
         else                 snprintf(next_buf, sizeof(next_buf), "in %ldd %ldh", rs / 86400, (rs / 3600) % 24);
+        // V2.8.40: say what a due upload waits for instead of an "in 0s" that
+        // never moves (waiting for WiFi / the clock, paused until restart after
+        // a failed update, or no server set). Literals, not next_buf: the
+        // longest does not fit its 32 bytes.
+        const char *next_txt = next_buf;
+        switch (f.next_state) {
+            case LOG_FTP_NEXT_WAIT_WIFI:  next_txt = "due, waiting for WiFi"; break;
+            case LOG_FTP_NEXT_WAIT_CLOCK: next_txt = "due, waiting for the clock (NTP)"; break;
+            case LOG_FTP_NEXT_PAUSED:     next_txt = "paused until restart (firmware update)"; break;
+            case LOG_FTP_NEXT_NO_SERVER:  next_txt = "none (no server set)"; break;
+            case LOG_FTP_NEXT_SCHEDULED:  default: break;
+        }
 
         const char *result_html;
         if (!f.have_last)         result_html = "—";
@@ -1407,7 +1419,7 @@ static void format_uploads(char *out, size_t sz) {
             f.have_last ? ago  : "",
             (unsigned long)f.last_bytes,
             result_html,
-            next_buf);
+            next_txt);
         if (f.have_last) {
             n = buf_append(out, sz, n, ")");
         }
@@ -3500,8 +3512,8 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     // ends during the wait below, the main loop's re-init poll and this
     // handler's teardown would otherwise line up within ~100 ms — either a
     // needless TLS connect torn down again, or (check-then-act) mqtt_init()
-    // landing just after the teardown's mqtt_stop() and keeping a ~50 KB TLS
-    // client up through the whole image write, the Heltec V2 case the
+    // landing just after the teardown's mqtt_stop() and keeping a TLS client
+    // (~18-25 KB idle on the Heltec V2, more while it connects) up through the whole image write, the Heltec V2 case the
     // teardown exists for. The main loop is inside the upload while it runs,
     // so it reads the flag before its next re-init check. Sticky like before:
     // no return path between here and the teardown (the confirm refusal above
@@ -3579,7 +3591,7 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     // V2.8.5 (review 1.8): suspend FIRST. The main loop polls every ~1 s and
     // re-inits MQTT whenever it is down and services are not suspended; with
     // this call after mqtt_stop() (as it was until V2.8.4) a poll landing in
-    // the gap rebuilt the ~50 KB TLS client mid-OTA — the exact Heltec OOM
+    // the gap rebuilt the TLS client (~18-25 KB idle, more while connecting) mid-OTA — the exact Heltec OOM
     // the teardown exists to prevent. See the V2.4.17 note further down.
     // V2.8.38: now set before the upload wait above (see there); repeating
     // the set-only call here costs nothing and keeps this teardown readable
@@ -3589,7 +3601,7 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     mqtt_stop();
     // V2.5.28: syslog deliberately stays UP through the whole flash (was
     // syslog_stop() here pre-V2.5.28). The teardown's heap win is mqtt_stop
-    // (~50 KB TLS) + log_ftp_pause; the UDP socket is only a few hundred
+    // (~18-25 KB of TLS idle on the Heltec V2, measured V2.4.13) + log_ftp_pause; the UDP socket is only a few hundred
     // bytes, so keeping it open is negligible and lets the entire OTA trace
     // (progress / verify / SUCCESS / FAILED) reach the syslog server —
     // including failures, which used to be invisible server-side.

@@ -1034,6 +1034,19 @@ static int test_ftp_due_rule(void) {
     EXPECT_TRUE(ftp_due_reached(now, due_fresh));
     // Old behaviour (due time left frozen): after 30 days it reads "not due"
     EXPECT_TRUE(!ftp_due_reached(now, due_old));
+    // V2.8.40 interval change: last attempt at 10 h uptime, 1440 min -> due
+    // 34 h; switched to 60 min it is due at 11 h (already passed at 12 h).
+    const uint32_t h = 3600u * 1000u;
+    const uint32_t due_1440 = 10u * h + 1440u * 60000u;
+    EXPECT_TRUE(ftp_due_rebase(due_1440, 1440u, 60u) == 11u * h);
+    EXPECT_TRUE(ftp_due_reached(12u * h, ftp_due_rebase(due_1440, 1440u, 60u)));
+    EXPECT_TRUE(!ftp_due_reached(12u * h, due_1440));          // without the re-base
+    EXPECT_TRUE(ftp_due_rebase(11u * h, 60u, 1440u) == 34u * h); // and back
+    EXPECT_TRUE(ftp_due_rebase(due_1440, 1440u, 1440u) == due_1440);
+    // Across the wrap: last attempt 1 h before it, 60 -> 120 min
+    const uint32_t last = 0u - h;
+    EXPECT_TRUE(ftp_due_rebase(last + 60u * 60000u, 60u, 120u) == last + 2u * h);
+    EXPECT_TRUE(!ftp_due_reached(last + 90u * 60000u, ftp_due_rebase(last + h, 60u, 120u)));
     return 1;
 }
 

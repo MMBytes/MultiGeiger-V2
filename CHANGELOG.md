@@ -9,6 +9,43 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.40 — A changed FTP upload interval applies at once, clearer FTP status
+
+For all boards. Only matters on nodes with the FTP log upload switched on.
+No change in how the nodes measure or upload their data.
+
+1. **A changed FTP upload interval applies at once.** Before, a new interval
+   only took effect after the next upload: going from once a day to once an
+   hour could still leave the next upload up to a day away. Now the next
+   upload is moved to "last upload (or the restart, before the first one) +
+   new interval" as soon as the settings are saved, and goes right away if
+   that time has already passed. The log then says `upload interval changed
+   from 1440 to 60 min - next upload rescheduled`. An upload that is already
+   due stays due.
+2. **The status page says what the next FTP upload is waiting for.** Instead
+   of a "next in 0s" that never changed, it shows `due, waiting for WiFi`,
+   `due, waiting for the clock (NTP)`, `paused until restart (firmware
+   update)` (after an update that did not complete) or `none (no server
+   set)`.
+3. **FTP switched on without a server no longer reports failed uploads.**
+   Before, the node stopped MQTT and logged a failed upload with four
+   repeat attempts at every interval (since V2.8.39 even right at the save).
+   Now it logs `FTP log upload is on, but no server is set - nothing is
+   uploaded` once and leaves MQTT alone.
+4. **After WiFi comes back, a log upload waits 15 seconds before it
+   starts** (counted from when WiFi has an address and the clock is set).
+   That normally gives MQTT time to reconnect first, so stopping it for the
+   upload is quick, instead of interrupting its connection attempt, which
+   could hold up the node's main task for up to about 10 seconds. The same
+   15 seconds apply after switching the FTP log upload on or entering a
+   server where there was none; the first upload then follows right away.
+5. **Internal: the comments on how much memory MQTT's encrypted connection
+   uses now agree** (about 18-25 KB on the Heltec WiFi LoRa 32 V2 while
+   connected), and a host test covers moving the next upload when the
+   interval changes.
+
+---
+
 ## V2.8.39 — The FTP log upload waits for WiFi instead of skipping a day, and starts right away when switched on
 
 For all boards. Only matters on nodes with the FTP log upload switched on,

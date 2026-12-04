@@ -24,8 +24,21 @@ void log_ftp_init(const char *chip_id, const config_t *cfg);
 /** @brief Call from the main loop with the current uptime in ms.
  *
  *  First upload fires one full interval after boot, then every
- *  cfg->ftp_interval_min minutes (60 if unset). No-op if disabled, WiFi down, time
- *  invalid, or not yet due.
+ *  cfg->ftp_interval_min minutes (60 if unset). No-op if disabled or not yet
+ *  due; a due upload is put off (retried next call) while the TX worker is
+ *  busy, a LoRaWAN exchange is on air, or (V2.8.38) a firmware update is in
+ *  progress. WiFi down or an invalid clock are checked inside the attempt
+ *  itself: such an attempt counts as failed and arms the retries.
+ *
+ *  The first due time is set by log_ftp_init() from the interval saved at
+ *  boot and counts from boot: switching FTP on in /config (applied without a
+ *  restart) on a node that has been up longer than that interval uploads at
+ *  once, and a shorter interval saved later only takes effect after this
+ *  first upload or a reboot. Caveat (pre-existing): the due test is a signed
+ *  32-bit millisecond difference, so once uptime is more than ~24.9 days past
+ *  a due time that was never acted on (the first one, or the next one while
+ *  FTP stayed switched off) it reads "not due" until 49.7 days after that due
+ *  time.
  */
 void log_ftp_loop(uint32_t now_ms);
 
@@ -61,8 +74,10 @@ void log_ftp_get_stats(log_ftp_stats_t *out);
 bool log_ftp_imminent(void);
 
 /** @brief True while an FTPS log upload runs (V2.8.15). The LoRaWAN worker
- *         doesn't start an exchange meanwhile — see radio_turn_rule.h.
- *         Safe from any task (one seq-cst load). */
+ *         doesn't start an exchange meanwhile — see radio_turn_rule.h — and
+ *         since V2.8.38 the OTA prep in update_post_inner() waits for it to
+ *         end, so the image write does not share the WiFi link and TLS memory
+ *         with the upload. Safe from any task (one seq-cst load). */
 bool log_ftp_is_busy(void);
 
 /** @brief Pause scheduled + retry FTP uploads until next reboot.
@@ -73,6 +88,11 @@ bool log_ftp_is_busy(void);
  *  Effect lasts until reboot — on a successful OTA the new firmware
  *  starts fresh; on a failed OTA the device must be rebooted to resume
  *  FTPS, but the configuration in NVS is unchanged.
+ *
+ *  Does not stop an upload that is already running. Since V2.8.38 the OTA
+ *  prep waits for that one (log_ftp_is_busy()), and log_ftp_loop() stays
+ *  off while main_ota_in_progress(); this flag keeps it off after a FAILED
+ *  OTA too, when that flag is cleared again.
  */
 void log_ftp_pause(void);
 

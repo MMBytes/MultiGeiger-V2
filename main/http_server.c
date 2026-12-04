@@ -3197,7 +3197,9 @@ static esp_err_t update_get(httpd_req_t *req) {
         // jumps to ~12 % = what Windows buffers, stands still for the full
         // 300 s wait, then completes; no browser timeout). A reload then
         // would not stop the node's preparation.
-        "<p>Before the update starts, the node finishes a running upload round. "
+        // V2.8.38: the same wait now also covers a running FTP log upload.
+        "<p>Before the update starts, the node finishes a running upload round "
+        "or log upload. "
         "The progress bar can stop for up to 5 minutes meanwhile. Please do not "
         "reload the page.</p>"
         "<input type=\"file\" id=\"f\" accept=\".bin\">"
@@ -3262,7 +3264,8 @@ fail:
 // Receive, plain HTTP: V2.4.13 weak-WiFi OTA value (see http_server_start).
 #define HTTPD_RECV_TIMEOUT_S      30
 // V2.8.35: longest wait in update_post_inner() for the running upload round to
-// finish before the OTA starts; a safety net only (see there).
+// finish before the OTA starts; a safety net only (see there). V2.8.38: the
+// same budget also covers a running FTP log upload.
 #define OTA_TX_WAIT_MAX_S         240
 // Receive, TLS: shorter because the handshake runs on the single httpd task
 // (V2.8.0, see http_server_start); the OTA retry count makes up the budget.
@@ -3492,6 +3495,20 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     // state with WiFi / MQTT / FTP still up.
     diag_log_heap("OTA prep");
 
+    // V2.8.38: keep the main loop from re-starting MQTT / syslog from here on,
+    // not only from the teardown below. An FTP log upload stops MQTT; when it
+    // ends during the wait below, the main loop's re-init poll and this
+    // handler's teardown would otherwise line up within ~100 ms — either a
+    // needless TLS connect torn down again, or (check-then-act) mqtt_init()
+    // landing just after the teardown's mqtt_stop() and keeping a ~50 KB TLS
+    // client up through the whole image write, the Heltec V2 case the
+    // teardown exists for. The main loop is inside the upload while it runs,
+    // so it reads the flag before its next re-init check. Sticky like before:
+    // no return path between here and the teardown (the confirm refusal above
+    // returns before it), so a refused update still leaves the services up and
+    // a failed one leaves them off exactly as the teardown did.
+    main_suspend_services();
+
     // Wait for the upload round in progress to finish, so the OTA write does
     // not share WiFi and TLS memory with it (V2.4.32: 60 s, was 10 s;
     // V2.8.35: up to OTA_TX_WAIT_MAX_S = 4 min, since openSenseMap alone
@@ -3506,21 +3523,46 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     // upload client needs ~5 min before the first byte is read: our scripts
     // allow 600 s (curl -m) / 420 s per socket operation. The web pages do
     // not answer while this handler waits.
-    ESP_LOGI(TAG, "OTA prep: waiting for the upload round to finish (up to %d min)",
+    //
+    // V2.8.38: the same wait also covers a running FTP log upload. It runs on
+    // the main task, not the TX worker, so tx_is_idle() never saw it, and
+    // log_ftp_pause() below only stops uploads that have not started yet
+    // (2026-12-04 XIAO: an upload started 54 s before the POST ran on beside
+    // the image write for 78 s, both at a crawl). No new upload starts while
+    // we wait: log_ftp_loop() publishes its busy flag and then reads
+    // main_ota_in_progress(), set in update_post() before we read
+    // log_ftp_is_busy() here (seq-cst, see rt_ftps_may_start()). Shared
+    // budget, so the total prep time and the client timeouts above stay as
+    // they were; an upload still running at the cap (a whole 4 MB log at a
+    // few KB/s can take longer) overlaps as before.
+    ESP_LOGI(TAG, "OTA prep: waiting for a running upload round or FTP log upload to finish (up to %d min)",
              OTA_TX_WAIT_MAX_S / 60);
     const int64_t t_wait_us = esp_timer_get_time();
     int64_t next_note_s = 30;
-    while (!tx_is_idle()) {
+    bool ftp_noted = false;   // log the FTP wait once, not every 100 ms
+    for (;;) {
+        const bool round_busy = !tx_is_idle();
+        const bool ftp_busy   = log_ftp_is_busy();
+        if (!round_busy && !ftp_busy) break;
+        // Plain words for the log: which of the two is still running.
+        const char *what = round_busy && ftp_busy ? "upload round and FTP log upload"
+                         : round_busy             ? "upload round"
+                         :                          "FTP log upload";
+        if (ftp_busy && !ftp_noted) {
+            ESP_LOGI(TAG, "OTA prep: an FTP log upload is running - waiting for it to finish");
+            ftp_noted = true;
+        }
         const int64_t waited_s = (esp_timer_get_time() - t_wait_us) / 1000000;
         if (waited_s >= OTA_TX_WAIT_MAX_S) {
-            ESP_LOGW(TAG, "OTA prep: upload round still running after %d s - starting the update "
-                     "anyway (a round normally ends well within this time; only many unreachable services take longer)",
-                     OTA_TX_WAIT_MAX_S);
+            ESP_LOGW(TAG, "OTA prep: %s still running after %d s - starting the update anyway "
+                     "(a round normally ends well within this time; only many unreachable services "
+                     "or a whole log over a slow link take longer)",
+                     what, OTA_TX_WAIT_MAX_S);
             break;
         }
         if (waited_s >= next_note_s) {
-            ESP_LOGI(TAG, "OTA prep: still waiting for the upload round to finish (%d s so far)",
-                     (int)waited_s);
+            ESP_LOGI(TAG, "OTA prep: still waiting for the %s to finish (%d s so far)",
+                     what, (int)waited_s);
             next_note_s += 30;
         }
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -3539,6 +3581,9 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     // this call after mqtt_stop() (as it was until V2.8.4) a poll landing in
     // the gap rebuilt the ~50 KB TLS client mid-OTA — the exact Heltec OOM
     // the teardown exists to prevent. See the V2.4.17 note further down.
+    // V2.8.38: now set before the upload wait above (see there); repeating
+    // the set-only call here costs nothing and keeps this teardown readable
+    // on its own.
     main_suspend_services();
     log_ftp_pause();
     mqtt_stop();

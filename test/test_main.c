@@ -992,9 +992,13 @@ static int test_radio_turn_rule(void) {
     EXPECT_TRUE(!rt_lorawan_may_start(true, true));     // FTPS running
     EXPECT_TRUE(!rt_lorawan_may_start(false, true));
     // FTPS: the old tx_is_idle() rule plus no exchange on air
-    EXPECT_TRUE(rt_ftps_may_start(true, false));
-    EXPECT_TRUE(!rt_ftps_may_start(false, false));      // unchanged pre-V2.8.15 rule
-    EXPECT_TRUE(!rt_ftps_may_start(true, true));        // exchange on air
+    EXPECT_TRUE(rt_ftps_may_start(true, false, false));
+    EXPECT_TRUE(!rt_ftps_may_start(false, false, false));   // unchanged pre-V2.8.15 rule
+    EXPECT_TRUE(!rt_ftps_may_start(true, true, false));     // exchange on air
+    // V2.8.38: and no firmware update in progress, even with everything else
+    // idle — the case that let an upload start during the OTA's wait.
+    EXPECT_TRUE(!rt_ftps_may_start(true, false, true));
+    EXPECT_TRUE(!rt_ftps_may_start(false, true, true));
     // WiFi upload round: only an exchange on air holds it back
     EXPECT_TRUE(rt_tx_round_may_start(false));
     EXPECT_TRUE(!rt_tx_round_may_start(true));

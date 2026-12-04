@@ -12,7 +12,9 @@
  *    - lorawan_on_air()   (lorawan.cpp, s_busy) — a LoRaWAN exchange (join
  *                         attempt, or uplink with its receive windows) is
  *                         running; the flag the OTA suspension waits on;
- *    - log_ftp_is_busy()  (log_ftp.c) — an FTPS log upload is running.
+ *    - log_ftp_is_busy()  (log_ftp.c) — an FTPS log upload is running; since
+ *                         V2.8.38 the OTA prep waits on it too (see
+ *                         rt_ftps_may_start()).
  *  Each side publishes its own flag first and then checks the other's
  *  (seq-cst, the handshake lorawan.cpp already uses against the OTA
  *  suspension), so two transfers can never both decide to go.
@@ -45,10 +47,24 @@ static inline bool rt_lorawan_may_start(bool tx_idle, bool ftps_busy) {
     return tx_idle && !ftps_busy;
 }
 
-/** @brief An FTPS upload may go: the existing tx_is_idle() rule, plus no
- *         LoRaWAN exchange on air. */
-static inline bool rt_ftps_may_start(bool tx_idle, bool on_air) {
-    return tx_idle && !on_air;
+/** @brief An FTPS upload may go: the existing tx_is_idle() rule, no LoRaWAN
+ *         exchange on air, and no firmware update in progress.
+ *
+ *  V2.8.38: @p ota_in_progress is main_ota_in_progress(). The caller publishes
+ *  log_ftp_is_busy() first and then reads it; update_post() sets the OTA flag
+ *  first and then waits while log_ftp_is_busy() (seq-cst on both sides, the
+ *  same handshake as tx_task() against the OTA). So an upload either started
+ *  before the OTA and the OTA waits for it, or it sees the flag and backs off.
+ *  Before, an upload could still start after the OTA's wait for the upload
+ *  round had ended (while a round runs tx_idle already holds it back) and
+ *  before log_ftp_pause() — the poll gap and the LoRaWAN stop in between.
+ *
+ *  @param tx_idle          tx_is_idle(): no WiFi upload round running or queued
+ *  @param on_air           lorawan_on_air(): a LoRaWAN exchange is running
+ *  @param ota_in_progress  main_ota_in_progress(): POST /update is being handled
+ */
+static inline bool rt_ftps_may_start(bool tx_idle, bool on_air, bool ota_in_progress) {
+    return tx_idle && !on_air && !ota_in_progress;
 }
 
 /** @brief A WiFi upload round (already marked busy) may run: no LoRaWAN

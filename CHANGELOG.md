@@ -9,6 +9,40 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.38 — A firmware update waits for a running FTP log upload
+
+For all boards. Only matters on nodes with the FTP log upload switched on.
+No change in how the nodes measure or upload.
+
+1. **A firmware update now waits for a running FTP log upload to finish.**
+   Before an update starts, the node already finishes a running upload
+   round, so the update does not share the WiFi link and memory with it.
+   The FTP log upload was not part of that wait: an upload that was already
+   running carried on beside the update, and one could still start just
+   before the update began writing, while the node was stopping LoRaWAN.
+   Nothing broke, but both transfers crawled (on 2026-12-04 a log upload
+   and an update on a node with weak WiFi ran side by side for 78 seconds,
+   the update at 9 KB/s). On a Heltec WiFi LoRa 32 V2 an encrypted (FTPS)
+   log upload also takes memory the update needs; the node already held
+   back new log uploads for that reason, but not a running one. Now the
+   update waits for the log upload too, within the same limit of 4 minutes
+   (if it is still running then, the update starts anyway, as with the
+   upload round), and no new log upload starts once an update has begun.
+   The log line `OTA prep: an FTP log upload is running - waiting for it to
+   finish` shows the wait. The update page says that the node finishes a
+   running upload round or log upload first. On a node with weak WiFi an
+   update can therefore start up to 4 minutes later than before; the
+   progress bar stands still meanwhile, as it already does while an upload
+   round finishes.
+2. **Internal: MQTT stays off from the start of an update.** A log upload
+   stops MQTT while it runs. When one now ends while the update is waiting,
+   the node no longer starts MQTT again only to stop it moments later for
+   the update.
+3. **Internal: a host test covers the new rule.** An FTP log upload may not
+   start while an update is in progress, even when everything else is idle.
+
+---
+
 ## V2.8.37 — Saving the settings no longer changes the hidden LNA setting
 
 For all boards except the Heltec WiFi LoRa 32 V4, which shows this setting.

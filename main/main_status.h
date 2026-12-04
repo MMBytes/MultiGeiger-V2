@@ -94,6 +94,15 @@ void main_request_restart(void);
  *  wants MQTT to auto-restart between FTPS uploads so per-cycle
  *  publishes resume.
  *
+ *  Since V2.5.28 the teardown no longer calls `syslog_stop()` (syslog
+ *  stays up so the OTA trace reaches the server); the flag still keeps
+ *  a not-yet-started syslog client from being initialised. V2.8.38: the
+ *  OTA handler sets it already before its wait for the upload round / FTP
+ *  log upload (right after the firmware-confirm check), so an FTP upload
+ *  that stopped MQTT and ends during that wait cannot have MQTT re-started
+ *  into the teardown. No return path lies between that call and the
+ *  teardown, so the end states above are unchanged.
+ *
  *  Idempotent. Once set, cannot be cleared (only path out is reboot).
  */
 void main_suspend_services(void);
@@ -125,6 +134,8 @@ bool main_services_suspended(void);
  *  after the OTA began (the main loop checks only before do_tx_cycle()).
  *  Seq-cst atomic, so the OTA prep's "set flag, then wait for tx_is_idle()"
  *  and the worker's "mark busy, then read flag" can't both miss each other.
+ *  V2.8.38: log_ftp_loop() reads it the same way (publish s_ftps_busy, then
+ *  read the flag), and the OTA prep also waits while log_ftp_is_busy().
  */
 void main_ota_begin(void);
 

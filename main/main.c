@@ -123,6 +123,8 @@ bool main_services_suspended(void) {
 // right after publishing its busy flag, while update_post_inner() sets it and
 // then reads tx_is_idle(): that store->load handshake across two cores needs
 // sequential consistency, which volatile does not give (see tx_task()).
+// V2.8.38: log_ftp_loop() is a second reader of the same kind (publishes
+// s_ftps_busy, then reads this flag; the OTA prep waits on log_ftp_is_busy()).
 static bool g_ota_in_progress = false;
 
 void main_ota_begin(void) {

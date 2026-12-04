@@ -50,7 +50,7 @@
 // for the nuclear-reset path when slot exhaustion persists.
 
 #include "applog.h"
-#include "main_status.h"   // V2.8.5: main_ota_in_progress() gates the PSA reset
+#include "main_status.h"   // main_ota_in_progress(): gates the PSA reset (V2.8.5) and the upload start (V2.8.38)
 #include "mqtt.h"          // V2.4.14: mqtt_stop()/mqtt_is_initialized() for FTPS heap teardown
 #include "ntp.h"
 #include "transmission.h"
@@ -1198,8 +1198,18 @@ void log_ftp_loop(uint32_t now_ms) {
     // that uses both (radio_turn_rule.h). Flag first, then check: an exchange
     // that starts in between sees s_ftps_busy and yields. On boards without
     // the radio lorawan_on_air() is always false — the old rule exactly.
+    // V2.8.38: and no POST /update in progress. Read AFTER the flag store:
+    // update_post() sets its flag first and then waits while we are busy, so
+    // either it sees our flag (and waits for this upload to end) or we see its
+    // flag here (and stay off) — s_paused above is set too late for this, only
+    // after the OTA's wait for the upload round.
+    // The plain early check first: during an OTA a due upload would otherwise
+    // set and clear s_ftps_busy on every main-loop pass, and an OTA poll
+    // catching that instant would log a running upload that isn't there. The
+    // read after the store below stays: it is the one that closes the race.
+    if (main_ota_in_progress()) return;
     __atomic_store_n(&s_ftps_busy, true, __ATOMIC_SEQ_CST);
-    if (!rt_ftps_may_start(tx_is_idle(), lorawan_on_air())) {
+    if (!rt_ftps_may_start(tx_is_idle(), lorawan_on_air(), main_ota_in_progress())) {
         __atomic_store_n(&s_ftps_busy, false, __ATOMIC_SEQ_CST);
         return;
     }

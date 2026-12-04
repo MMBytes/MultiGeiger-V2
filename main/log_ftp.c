@@ -32,6 +32,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"      // V2.8.39: wifi_up_ftp() checks the station's IPv4 address
 #include "esp_heap_caps.h"   // V2.3.15: per-upload heap drift diagnostic
 #include "esp_system.h"      // V2.3.15: esp_get_free_heap_size, _minimum_free_heap_size
 
@@ -56,6 +57,7 @@
 #include "transmission.h"
 #include "lorawan.h"          // V2.8.15: lorawan_on_air()
 #include "radio_turn_rule.h"  // V2.8.15: rt_ftps_may_start()
+#include "ftp_due_rule.h"     // V2.8.39: ftp_due_reached() / ftp_due_fresh()
 #include "util.h"
 
 static const char *TAG = "ftp";
@@ -159,9 +161,9 @@ void log_ftp_pause(void) {
 bool log_ftp_imminent(void) {
     if (!s_cfg || !s_cfg->ftp_enabled || s_paused) return false;
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    bool is_scheduled = ((int32_t)(now_ms - s_next_upload_ms) >= 0);
+    bool is_scheduled = ftp_due_reached(now_ms, s_next_upload_ms);
     bool is_retry     = (!is_scheduled && s_retry_count > 0 &&
-                         (int32_t)(now_ms - s_retry_ms) >= 0);
+                         ftp_due_reached(now_ms, s_retry_ms));
     return is_scheduled || is_retry;
 }
 
@@ -173,9 +175,37 @@ void log_ftp_note_psa_refreshed(void) {
     s_consecutive_psa_oom = 0;
 }
 
+// WiFi usable for an upload: associated with the AP AND the station interface
+// has an IPv4 address. V2.8.39: association alone (the test up to V2.8.38) is
+// true about a second before DHCP answers — on a bench node, after a reboot
+// the due upload went at 11:46:58.18, GOT_IP came at 11:46:59.15, the connect
+// failed and armed the retries. Before DHCP the address is 0.0.0.0.
 static bool wifi_up_ftp(void) {
     wifi_ap_record_t ap;
-    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip;
+    return sta && esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr != 0;
+}
+
+// --- Due-time housekeeping (V2.8.39) ----------------------------------------
+// The due tests below are signed 32-bit differences on the millisecond uptime,
+// which wraps every 49.7 days. They stay right only while a due time is never
+// more than ~24.9 days in the past. Up to V2.8.38 a due time could freeze
+// while FTP was switched off (log_ftp_loop() returned before touching it), so
+// switching FTP on more than ~24.9 days later read "not due" for up to ~25
+// days, silently. A due upload now also waits for WiFi / the clock without
+// being attempted (see log_ftp_loop()), another way for a due time to sit
+// still. Pulling a due time that has passed up to "now" keeps it exactly as
+// due and keeps the difference small.
+// Why a due upload is waiting (V2.8.39), so the wait is logged when it starts
+// and when its reason changes, not on every main-loop pass. Main task only.
+typedef enum { FTP_WAIT_NONE = 0, FTP_WAIT_WIFI, FTP_WAIT_CLOCK } ftp_wait_t;
+static ftp_wait_t s_wait_reason = FTP_WAIT_NONE;
+
+static void keep_due_times_fresh(uint32_t now_ms) {
+    s_next_upload_ms = ftp_due_fresh(now_ms, s_next_upload_ms);
+    if (s_retry_count > 0) s_retry_ms = ftp_due_fresh(now_ms, s_retry_ms);
 }
 
 // --- I/O abstraction --------------------------------------------------------
@@ -1174,11 +1204,24 @@ void log_ftp_loop(uint32_t now_ms) {
     // recovery) stays here because it's intrinsically tied to FTP
     // upload state.
 
-    if (!s_cfg || !s_cfg->ftp_enabled) return;
+    if (!s_cfg) return;
+    if (!s_cfg->ftp_enabled) {
+        // V2.8.39: while FTP is off, keep the due time at "now" and drop any
+        // retries left over from before. Switching FTP on in /config (applied
+        // without a restart) then uploads at once, as soon as WiFi and the
+        // clock are ready — whatever the uptime — instead of at the due time
+        // set at boot, or ~25 days late after a 32-bit wrap (see
+        // keep_due_times_fresh()).
+        s_next_upload_ms = now_ms;
+        s_retry_count    = 0;
+        s_retry_ms       = 0;
+        s_wait_reason    = FTP_WAIT_NONE;   // a wait cut short by switching off
+        return;
+    }
 
-    bool is_scheduled = ((int32_t)(now_ms - s_next_upload_ms) >= 0);
+    bool is_scheduled = ftp_due_reached(now_ms, s_next_upload_ms);
     bool is_retry     = (!is_scheduled && s_retry_count > 0 &&
-                         (int32_t)(now_ms - s_retry_ms) >= 0);
+                         ftp_due_reached(now_ms, s_retry_ms));
 
     if (!is_scheduled && !is_retry) return;
 
@@ -1188,6 +1231,33 @@ void log_ftp_loop(uint32_t now_ms) {
     if (s_paused) {
         ESP_LOGD(TAG, "skip: paused (OTA teardown)");
         return;
+    }
+
+    // V2.8.39: wait for WiFi and a valid clock BEFORE this attempt uses up
+    // anything. Up to V2.8.38 these were checked only inside do_ftp_upload(),
+    // after the schedule had moved on by a whole interval and MQTT had been
+    // stopped (a clean MQTT disconnect cannot go out without WiFi and could
+    // block this task for seconds). The "failed" attempt then armed the
+    // retries, and when WiFi stayed away for their ~12 min, that interval's
+    // upload was skipped altogether (a whole day on a node uploading daily).
+    // Now a due upload simply waits, logged when the wait starts and whenever
+    // its reason changes (WiFi, then the clock), and goes as soon as both are
+    // back. The checks in do_ftp_upload() stay as the safety net for WiFi
+    // dropping in between.
+    {
+        const bool wifi_ok  = wifi_up_ftp();
+        const bool clock_ok = ntp_time_valid();
+        if (!wifi_ok || !clock_ok) {
+            const ftp_wait_t why = !wifi_ok ? FTP_WAIT_WIFI : FTP_WAIT_CLOCK;
+            if (why != s_wait_reason) {
+                ESP_LOGI(TAG, "upload due - waiting for %s",
+                         why == FTP_WAIT_WIFI ? "WiFi" : "the clock (NTP)");
+                s_wait_reason = why;
+            }
+            keep_due_times_fresh(now_ms);
+            return;
+        }
+        s_wait_reason = FTP_WAIT_NONE;
     }
 
     // Don't run while the TX worker is busy — FTP + TLS POSTs competing for
@@ -1248,7 +1318,9 @@ void log_ftp_loop(uint32_t now_ms) {
     // overhead (heap was never tight).
     bool mqtt_was_running = mqtt_is_initialized();
     if (mqtt_was_running) {
-        ESP_LOGI(TAG, "FTPS prep: stopping MQTT to free TLS state");
+        // V2.8.39: "FTP" or "FTPS" as configured (was always "FTPS").
+        ESP_LOGI(TAG, "FTP%s prep: stopping MQTT to free TLS state",
+                 s_cfg->ftp_tls ? "S" : "");
         mqtt_stop();
     }
 

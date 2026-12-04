@@ -45,6 +45,7 @@
 #include "log_ftp.h"
 #include "transmission.h"
 #endif
+#include "main_status.h"       // V2.8.39: main_services_suspended() re-checked in mqtt_init() (all boards)
 #include "mqtt_discovery.h"
 #include "sysinfo.h"
 #include "veml7700.h"
@@ -388,6 +389,20 @@ void mqtt_init(const config_t *cfg, const char *chip_id) {
     // Take the state mux around s_client assignment so a concurrent
     // publish_state on another task can't read a half-initialised client.
     if (s_state_mux) xSemaphoreTake(s_state_mux, portMAX_DELAY);
+    // V2.8.39: an update may have started since main.c's poll decided to call
+    // us. Its handler sets main_suspend_services() BEFORE its mqtt_stop()
+    // takes this mux. If that stop already ran, it found no client and
+    // returned, and we would now start one that lives through the whole image
+    // write (~18-25 KB of TLS on the Heltec V2, the memory the teardown frees).
+    // Re-checking the flag here, under the same mux, closes that: either we
+    // hold the mux first and its stop then finds our client and stops it, or
+    // its stop ran first, the flag was set before it, and we see it here.
+    if (main_services_suspended()) {
+        s_initialized = false;   // same state mqtt_stop() leaves behind
+        if (s_state_mux) xSemaphoreGive(s_state_mux);
+        ESP_LOGI(TAG, "not started: a firmware update is being prepared");
+        return;
+    }
     s_client = esp_mqtt_client_init(&mc);
     if (!s_client) {
         if (s_state_mux) xSemaphoreGive(s_state_mux);

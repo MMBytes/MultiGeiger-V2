@@ -47,6 +47,7 @@
 #include "lorawan_pa.h"      // V2.8.22: Heltec V4 PA gain RadioLib subtracts
 #include "lorawan_mac.h"     // V2.8.23: MAC commands + answers in plain words
 #include "radio_turn_rule.h" // V2.8.15: rt_lorawan/ftps/tx_round_may_start
+#include "ftp_due_rule.h"    // V2.8.39: ftp_due_reached / ftp_due_fresh
 #include "osm_retry_rule.h"  // V2.8.35: osm_may_retry (openSenseMap time budget)
 #include "tx_rc.h"           // V2.8.35: send result codes + round-log classification
 #include "env_api.h"         // env_api_format (/api/env wire contract; parse follows)
@@ -1002,6 +1003,37 @@ static int test_radio_turn_rule(void) {
     // WiFi upload round: only an exchange on air holds it back
     EXPECT_TRUE(rt_tx_round_may_start(false));
     EXPECT_TRUE(!rt_tx_round_may_start(true));
+    return 1;
+}
+
+// V2.8.39 FTP due times across the 32-bit millisecond uptime wrap: a due
+// time that waits (FTP off, or held back until WiFi and the clock are ready)
+// must still read "due" after any length of wait once ftp_due_fresh() is
+// applied each pass; without it, more than ~24.9 days of waiting read
+// "not due" (the V2.8.38 bug).
+static int test_ftp_due_rule(void) {
+    // Basics, incl. across the wrap
+    EXPECT_TRUE(ftp_due_reached(1000u, 1000u));
+    EXPECT_TRUE(ftp_due_reached(1001u, 1000u));
+    EXPECT_TRUE(!ftp_due_reached(999u, 1000u));
+    EXPECT_TRUE(ftp_due_reached(5u, 0xFFFFFFF0u));            // due just before the wrap
+    EXPECT_TRUE(!ftp_due_reached(0xFFFFFFF0u, 5u));           // due just after it
+    EXPECT_TRUE(ftp_due_fresh(2000u, 1000u) == 2000u);        // passed -> now
+    EXPECT_TRUE(ftp_due_fresh(500u, 1000u) == 1000u);         // ahead -> unchanged
+    EXPECT_TRUE(ftp_due_fresh(1000u, 1000u) == 1000u);
+    // 30 days of waiting in 1-minute passes, from a start uptime chosen so
+    // the wait crosses the 49.7-day wrap.
+    const uint32_t step = 60u * 1000u;
+    uint32_t now = 0xC0000000u;                    // ~37 days of uptime
+    uint32_t due_fresh = now, due_old = now;
+    for (int i = 0; i < 30 * 24 * 60; i++) {
+        now += step;                               // wraps past 0xFFFFFFFF
+        due_fresh = ftp_due_fresh(now, due_fresh);
+        EXPECT_TRUE(ftp_due_reached(now, due_fresh));   // due on every pass
+    }
+    EXPECT_TRUE(ftp_due_reached(now, due_fresh));
+    // Old behaviour (due time left frozen): after 30 days it reads "not due"
+    EXPECT_TRUE(!ftp_due_reached(now, due_old));
     return 1;
 }
 
@@ -5203,6 +5235,7 @@ int main(int argc, char **argv) {
     RUN(test_lw_boot_line_states);
     RUN(test_lw_boot_line_variants);
     RUN(test_radio_turn_rule);
+    RUN(test_ftp_due_rule);
     RUN(test_osm_may_retry);
     RUN(test_tx_rc_classification);
 

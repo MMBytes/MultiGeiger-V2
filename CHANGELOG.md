@@ -9,6 +9,46 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.39 — The FTP log upload waits for WiFi instead of skipping a day, and starts right away when switched on
+
+For all boards. Only matters on nodes with the FTP log upload switched on,
+except item 3 (nodes with MQTT). No change in how the nodes measure or
+upload their data.
+
+1. **A log upload that comes due while WiFi is down now waits for WiFi.**
+   Before, the node tried anyway, logged `FTP: upload failed — 4 retries
+   scheduled`, and moved its schedule on by a whole interval. If WiFi stayed
+   away for the 12 minutes of retries, that interval's upload was skipped
+   (a whole day on a node that uploads once a day; the log itself was not
+   lost, the next upload contains it). It also stopped MQTT for nothing.
+   Now the node logs `upload due - waiting for WiFi` (or `upload due -
+   waiting for the clock (NTP)`) and uploads as soon as WiFi has an address
+   and the clock is set; a repeat attempt after a failed upload waits the
+   same way. The next upload then counts from this delayed one. The node
+   also no longer tries in the second right after WiFi connects, before the
+   router has given it an address.
+2. **Switching the FTP log upload on starts the first upload right away.**
+   Before, the first upload after switching it on came at a time fixed when
+   the node started: at once if the node had been running longer than one
+   interval, otherwise up to one interval later. On a node that had been
+   running for more than about 25 days, it could even wait up to another
+   25 days, without any message. Now the first upload starts within seconds
+   of saving the settings (once WiFi and the clock are ready), whatever the
+   uptime. After that it repeats at the set interval, as before.
+3. **MQTT can no longer slip back on just as a firmware update starts.** If
+   the node was starting MQTT at the very moment an update began, MQTT
+   could come up again after the update had stopped it and stay connected
+   while the update was written. On a Heltec WiFi LoRa 32 V2 that takes
+   memory the update needs, and the update could fail (trying again would
+   work). This needed a timing window of under a millisecond, so it was
+   very rare; it has not been seen on a node.
+4. **The log line before a plain FTP upload says "FTP prep"** instead of
+   "FTPS prep".
+5. **Internal: a host test covers the due-time logic across the 49.7-day
+   uptime wrap.**
+
+---
+
 ## V2.8.38 — A firmware update waits for a running FTP log upload
 
 For all boards. Only matters on nodes with the FTP log upload switched on.

@@ -101,7 +101,10 @@ void main_request_restart(void);
  *  log upload (right after the firmware-confirm check), so an FTP upload
  *  that stopped MQTT and ends during that wait cannot have MQTT re-started
  *  into the teardown. No return path lies between that call and the
- *  teardown, so the end states above are unchanged.
+ *  teardown, so the end states above are unchanged. V2.8.39: mqtt_init()
+ *  reads it again under its state mutex just before creating the client,
+ *  so an init the poll had already started cannot finish after the
+ *  teardown's mqtt_stop() (which takes the same mutex).
  *
  *  Idempotent. Once set, cannot be cleared (only path out is reboot).
  */

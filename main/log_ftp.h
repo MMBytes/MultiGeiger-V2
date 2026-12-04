@@ -23,22 +23,24 @@ void log_ftp_init(const char *chip_id, const config_t *cfg);
 
 /** @brief Call from the main loop with the current uptime in ms.
  *
- *  First upload fires one full interval after boot, then every
- *  cfg->ftp_interval_min minutes (60 if unset). No-op if disabled or not yet
- *  due; a due upload is put off (retried next call) while the TX worker is
- *  busy, a LoRaWAN exchange is on air, or (V2.8.38) a firmware update is in
- *  progress. WiFi down or an invalid clock are checked inside the attempt
- *  itself: such an attempt counts as failed and arms the retries.
+ *  With FTP on at boot, the first upload fires one full interval after boot
+ *  (log_ftp_init(), from the interval saved at boot), then every
+ *  cfg->ftp_interval_min minutes (60 if unset), counted from each first
+ *  attempt; an interval saved later takes effect from the next attempt.
+ *  No-op if not yet due. A due upload is put off (tried again next call)
+ *  while the TX worker is busy, a LoRaWAN exchange is on air, (V2.8.38) a
+ *  firmware update is in progress, or (V2.8.39) WiFi is not associated or has
+ *  no IPv4 address yet, or the clock is not set; these no longer count as a
+ *  failed attempt (retries wait the same way), so the upload goes as soon as
+ *  WiFi and the clock are back instead of losing its interval. The next
+ *  interval then counts from that delayed upload.
  *
- *  The first due time is set by log_ftp_init() from the interval saved at
- *  boot and counts from boot: switching FTP on in /config (applied without a
- *  restart) on a node that has been up longer than that interval uploads at
- *  once, and a shorter interval saved later only takes effect after this
- *  first upload or a reboot. Caveat (pre-existing): the due test is a signed
- *  32-bit millisecond difference, so once uptime is more than ~24.9 days past
- *  a due time that was never acted on (the first one, or the next one while
- *  FTP stayed switched off) it reads "not due" until 49.7 days after that due
- *  time.
+ *  V2.8.39: while FTP is switched off the due time is held at "now", so
+ *  switching it on in /config (applied without a restart) uploads at once
+ *  (once WiFi and the clock are ready), whatever the uptime. Due times that
+ *  wait are kept fresh too, so the signed 32-bit due test (millisecond uptime
+ *  wraps every 49.7 days) can no longer read a long-passed due time as
+ *  "not due" — up to V2.8.38 that could hold uploads back for ~25 days.
  */
 void log_ftp_loop(uint32_t now_ms);
 
@@ -70,6 +72,9 @@ void log_ftp_get_stats(log_ftp_stats_t *out);
  *  they land on adjacent ticks the main loop would otherwise restart MQTT in
  *  the gap (full TLS connect + HA discovery) only for FTP to tear it down
  *  ~180 ms later. Computes uptime internally; safe from the main task.
+ *  V2.8.39: also true for the whole time a due upload waits for WiFi or the
+ *  clock; the MQTT start needs both of those itself, so it then comes up
+ *  right after the upload instead of just before it.
  */
 bool log_ftp_imminent(void);
 

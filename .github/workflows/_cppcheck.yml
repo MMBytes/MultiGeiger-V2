@@ -37,7 +37,7 @@ permissions:
   contents: read
 
 jobs:
-  # Builds cppcheck 2.22.0 from source ONCE and hands it to every matrix leg
+  # Builds cppcheck 2.23.0 from source ONCE and hands it to every matrix leg
   # below via artifact, instead of each of the 10 legs building it in
   # parallel. The first cut of this (single build step inlined into the
   # matrix job, cached via actions/cache) had all 10 legs race to build AND
@@ -48,17 +48,17 @@ jobs:
   # This job runs once; the matrix below downloads its output instead of
   # rebuilding.
   build-cppcheck:
-    name: build cppcheck 2.22.0
+    name: build cppcheck 2.23.0
     runs-on: ubuntu-latest
     steps:
       # Ubuntu's apt package is frozen at whatever shipped with the runner's
       # Ubuntu release (2.13.0 on ubuntu-latest as of this writing) and never
       # rolls forward within that release. Build from source instead, pinned
-      # to 2.22.0 by commit SHA (mirroring the espressif/esp-idf-ci-action
+      # to 2.23.0 by commit SHA (mirroring the espressif/esp-idf-ci-action
       # SHA-pin convention in build.yml) for a reproducible baseline. Local
       # pre-build gating in _build.cmd points at whatever cppcheck is
-      # installed on the dev machine — 2.21.0 when this pin moved to 2.22.0
-      # (2026-10-06); upgrade it so local and CI findings agree.
+      # installed on the dev machine — 2.23.0 on both since this pin moved
+      # (2026-12-14); upgrade both together so local and CI findings agree.
       # Cached by version so only the first run after a version bump pays the
       # build cost at all.
       # Build with prefix /usr/local (cmake's default) — the SAME prefix the
@@ -86,22 +86,23 @@ jobs:
       # `sudo cmake --install` into /usr/local (only paid on a cache miss)
       # purely so the binary's baked-in FILESDIR matches where matrix jobs
       # deploy it.
-      - name: Cache cppcheck 2.22.0 build
+      - name: Cache cppcheck 2.23.0 build
         id: cppcheck_cache
         uses: actions/cache@v6
         with:
           path: cppcheck-dist
-          key: cppcheck-2.22.0-a436ca3-${{ runner.os }}
+          key: cppcheck-2.23.0-a49ebec-${{ runner.os }}
 
-      - name: Build cppcheck 2.22.0
+      - name: Build cppcheck 2.23.0
         if: steps.cppcheck_cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq cmake build-essential
           # One variable for fetch AND checkout: the 2.22.0 bump updated only
           # the fetch line, so checkout still asked for the unfetched 2.21.0
           # commit and the job died before any analysis ran. Keep this SHA,
-          # the cache key above and the version labels in step.
-          CPPCHECK_SHA=a436ca35ed1887bee789765122b65ed2d7a7e045   # tag 2.22.0
+          # the cache key above, the version labels and the version check
+          # below in step.
+          CPPCHECK_SHA=a49ebecab666e1a8db3341277cb72edaff372d60   # tag 2.23.0
           git clone --depth 1 https://github.com/danmar/cppcheck.git /tmp/cppcheck-src
           git -C /tmp/cppcheck-src fetch --depth 1 origin "$CPPCHECK_SHA"
           git -C /tmp/cppcheck-src checkout "$CPPCHECK_SHA"
@@ -112,13 +113,18 @@ jobs:
           cp /usr/local/bin/cppcheck cppcheck-dist/bin/
           cp -r /usr/local/share/Cppcheck cppcheck-dist/share/
 
+      # Fails the job when the binary is not the pinned version (a bump that
+      # updates only some of the places above would otherwise go unnoticed).
       - name: Verify cppcheck version
-        run: cppcheck-dist/bin/cppcheck --version
+        run: |
+          v="$(cppcheck-dist/bin/cppcheck --version)"
+          echo "$v"
+          [ "$v" = "Cppcheck 2.23.0" ] || { echo "::error::expected Cppcheck 2.23.0, got: $v"; exit 1; }
 
       - name: Upload cppcheck build
         uses: actions/upload-artifact@v7
         with:
-          name: cppcheck-2.22.0-build
+          name: cppcheck-2.23.0-build
           path: cppcheck-dist
           retention-days: 1
 
@@ -176,10 +182,10 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      - name: Download cppcheck 2.22.0 build
+      - name: Download cppcheck 2.23.0 build
         uses: actions/download-artifact@v8
         with:
-          name: cppcheck-2.22.0-build
+          name: cppcheck-2.23.0-build
           path: /tmp/cppcheck-dist
 
       - name: Install cppcheck from downloaded build

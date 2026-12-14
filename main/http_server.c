@@ -1821,6 +1821,13 @@ static esp_err_t config_get(httpd_req_t *req) {
         char muser      [ESC_WORST(CFG_USER_NAME_MAX)];
         char mpfx       [ESC_WORST(CFG_MQTT_PFX_MAX)];
         char slh        [ESC_WORST(CFG_SYSLOG_HOST_MAX)];   // V2.4.15: syslog
+#if HAL_HAS_SYSLOG_RELP
+        // V2.8.42: transport select + port field + RELP note, built here so the
+        // page snprintf keeps exactly one argument in that place (the port's):
+        // a changed argument count moves cppcheck's sprintfOverlappingData
+        // false positive onto other "" arguments (see the revc args below).
+        char slrelp     [800];
+#endif
 #if HAL_HAS_LORAWAN
         // V2.6.23 (T8): DevEUI/JoinEUI are plain hex strings — no HTML
         // metacharacters possible in a value that later passes lw_hex_decode —
@@ -1871,6 +1878,23 @@ static esp_err_t config_get(httpd_req_t *req) {
     html_esc(s_cfg->mqtt_topic_prefix, e->mpfx,  sizeof(e->mpfx));
     html_esc(s_cfg->mqtt_tls_ca,       e_mca,   ESC_WORST(CFG_MQTT_CA_CERT_MAX));
     html_esc(s_cfg->syslog_host,       e->slh,   sizeof(e->slh));
+#if HAL_HAS_SYSLOG_RELP
+    snprintf(e->slrelp, sizeof(e->slrelp),
+             "<label>Syslog transport <span class=\"r\">*</span>"
+             "<select name=\"syslog_pr\">"
+             "<option value=\"0\"%s>UDP</option>"
+             "<option value=\"1\"%s>RELP (TCP, every line confirmed, resends after an outage)</option>"
+             "</select></label>"
+             "<label>Syslog port <span class=\"r\">*</span> <small>Port: 514 for UDP, 2514 for RELP</small>"
+             "<input type=\"text\" inputmode=\"numeric\" name=\"syslog_p\" value=\"%lu\"></label>"
+             "<p style=\"font-size:0.85em;color:#666;line-height:1.4\">RELP (rsyslog&#39;s "
+             "<code>imrelp</code> input on the server) confirms every line; after a WiFi or "
+             "server outage the node sends what the server missed, from its log memory. "
+             "A few lines can arrive twice after a reconnect.</p>",
+             s_cfg->syslog_proto == 0 ? " selected" : "",
+             s_cfg->syslog_proto == 1 ? " selected" : "",
+             (unsigned long)s_cfg->syslog_port);
+#endif
 #if HAL_HAS_LORAWAN
     html_esc(s_cfg->lorawan_deveui,    e->lora_deveui,  sizeof(e->lora_deveui));
     html_esc(s_cfg->lorawan_joineui,   e->lora_joineui, sizeof(e->lora_joineui));
@@ -2451,6 +2475,14 @@ static esp_err_t config_get(httpd_req_t *req) {
                      // the broker host (or any syslog receiver) catches every ESP_LOG
                      // line emitted after STA connect. Boot logs stay in the on-device
                      // ring buffer (visible via /log). See [[reference_syslog_pi_setup]].
+#if HAL_HAS_SYSLOG_RELP
+                     // V2.8.42: both transports on this board (static text only, no args).
+                     "<h3>Syslog</h3>"
+                     "<p style=\"font-size:0.85em;color:#666;line-height:1.4\">"
+                     "Sends every device log entry (RFC 5424) to a LAN syslog server (e.g. "
+                     "<code>rsyslog</code>), over UDP (fire-and-forget, no buffering) or RELP "
+                     "(below). Plaintext — for trusted-LAN use only.</p>"
+#else
                      "<h3>Syslog (UDP)</h3>"
                      "<p style=\"font-size:0.85em;color:#666;line-height:1.4\">"
                      "Per-line UDP shipping (RFC 5424) of every device log entry to a LAN "
@@ -2458,12 +2490,20 @@ static esp_err_t config_get(httpd_req_t *req) {
                      "MQTT broker). Plaintext — for trusted-LAN use only. Tiny heap "
                      "footprint (~0 KB persistent) and zero retry/buffer state, making it "
                      "the cheapest log-shipping path on Heltec V2.</p>"
+#endif
                      "<div class=\"chk\"><label><input type=\"checkbox\" name=\"syslog_en\" %s> "
                      "Enable syslog forwarding <span class=\"r\">*</span></label></div>"
                      "<label>Syslog server host (or IP) <span class=\"r\">*</span>"
                      "<input type=\"text\" name=\"syslog_h\" value=\"%s\" maxlength=\"63\"></label>"
+#if HAL_HAS_SYSLOG_RELP
+                     // V2.8.42: transport select + port + note, pre-built in e->slrelp
+                     // (one %s in the port's place); boards without RELP keep the old
+                     // markup exactly.
+                     "%s"
+#else
                      "<label>Syslog UDP port <span class=\"r\">*</span>"
                      "<input type=\"text\" inputmode=\"numeric\" name=\"syslog_p\" value=\"%lu\"></label>"
+#endif
                      "<h3>Tick, LED and display</h3>"
                      "<div class=\"chk\"><label><input type=\"checkbox\" name=\"sp_tick\" %s> "
                      "Speaker tick on each GM pulse <span class=\"r\">*</span></label></div><br>"
@@ -2717,10 +2757,15 @@ static esp_err_t config_get(httpd_req_t *req) {
                      s_cfg->mqtt_tls_mode == 1 ? " selected" : "",
                      s_cfg->mqtt_tls_mode == 2 ? " selected" : "",
                      e_mca,
-                     // V2.4.15: syslog row format args (3 in order: enable / host / port).
+                     // V2.4.15: syslog row format args (3 in order: enable / host / port;
+                     // V2.8.42: where RELP exists the port slot is the pre-built e->slrelp).
                      s_cfg->syslog_enable ? "checked" : "",
                      e->slh,
+#if HAL_HAS_SYSLOG_RELP
+                     e->slrelp,   // V2.8.42: select + port + note, one argument
+#else
                      (unsigned long)s_cfg->syslog_port,
+#endif
                      s_cfg->speaker_tick ? "checked" : "",
                      s_cfg->led_tick ? "checked" : "",
                      s_cfg->play_sound ? "checked" : "",

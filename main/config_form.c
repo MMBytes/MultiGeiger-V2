@@ -341,6 +341,10 @@ static void unknown_add(config_form_result_t *res, int *un, const char *key) {
     *un = buf_append(res->unknown, sizeof(res->unknown), *un, "%s%s", *un ? ", " : "", key);
 }
 
+uint8_t syslog_effective_proto(const config_t *cfg, const config_form_caps_t *caps) {
+    return caps->has_syslog_relp ? cfg->syslog_proto : 0;
+}
+
 void config_form_unknown_text(const config_form_result_t *res, char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = 0;
@@ -565,6 +569,10 @@ void config_apply_form(config_t *next, const config_t *prev, char *body,
     // dump and the page are all under HAL_HAS_LORA_FEM), so the kept value has
     // no effect.
     if (!caps->has_lora_fem) next->lorawan_lna = prev->lorawan_lna;
+
+    // V2.8.42: RELP exists only where the board has it; elsewhere a hand-crafted
+    // POST cannot store it (the select is not even rendered there).
+    if (!caps->has_syslog_relp) next->syslog_proto = 0;
 
     // ftp_ps_dis is greyed out (and force-unchecked) in the UI when the
     // global wifi_ps_dis is ticked, so the form won't POST it. Preserve the

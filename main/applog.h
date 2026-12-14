@@ -15,6 +15,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "applog_ring.h"   // applog_read_t (V2.8.42)
+
 /** Longest log line applog formats (prefix included); longer lines are cut.
  *  V2.8.32: public so callers with long lines can assert they fit. */
 #define APPLOG_LINE_MAX 1024
@@ -93,6 +95,14 @@ void applog_stream_end(void);
  *  Returns 0 (and still calls @p publish) when applog isn't initialised.
  */
 uint64_t applog_publish_mark(void (*publish)(const void *arg), const void *arg);
+
+/** @brief V2.8.42: copy log bytes from stream position @p *from (RELP sender).
+ *
+ *  Under the applog mutex: an overwritten @p *from is moved to the oldest byte
+ *  still in the ring (skipped count in `lost`), then up to @p max bytes are
+ *  copied; the copy does not move @p *from. All zero before applog_init().
+ *  See applog_ring_read() for the exact rules. */
+applog_read_t applog_read_from(uint64_t *from, char *dst, size_t max);
 
 /** @brief V2.8.17: size of the ring in bytes (HAL_LOG_RING_BYTES), so a
  *         reader can tell how much room is left before the ring wraps. */

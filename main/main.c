@@ -53,6 +53,10 @@
 #include "sd_logger.h"          // V2.6.19: standalone mode — per-cycle CSV logger
 #include "speaker.h"
 #include "syslog.h"
+#if HAL_HAS_SYSLOG_RELP
+#include "syslog_relp.h"   // V2.8.42: syslog over RELP (sender task)
+#include "config_form.h"   // V2.8.42: syslog_effective_proto / config_form_caps_from_hal
+#endif
 #include "telemetry.h"          // V2.6.19: standalone mode — neutral column registry
 #include "tls_cert.h"          // V2.8.0: per-device HTTPS credential (PSRAM boards)
 #include "transmission.h"
@@ -2239,17 +2243,34 @@ void app_main(void) {
         // clock is best-effort polish in the message). syslog_init is a
         // no-op when syslog_enable=false or syslog_host is empty.
         // syslog_is_initialized() flips true only on successful socket
-        // open, so the poll naturally retries if the first attempt failed
-        // (e.g. DNS not ready) on subsequent ticks.
+        // open (RELP: once the sender task exists), so the poll naturally
+        // retries if the first attempt failed (e.g. DNS not ready) on
+        // subsequent ticks.
         // V2.4.17: same suspension gate as MQTT above — OTA teardown stays
         // sticky until reboot.
         if (g_cfg.syslog_enable && g_cfg.syslog_host[0] &&
             !syslog_is_initialized() && !main_services_suspended() &&
             n_got_ip > 0) {
-            ESP_LOGI(TAG, "STA has IP — starting syslog UDP client");
-            syslog_init(g_cfg.syslog_host,
-                        (uint16_t)g_cfg.syslog_port,
-                        g_cfg.wifi_hostname);
+#if HAL_HAS_SYSLOG_RELP
+            const config_form_caps_t sl_caps = config_form_caps_from_hal();
+            if (syslog_effective_proto(&g_cfg, &sl_caps) == 1) {
+                // V2.8.42: RELP — the sender task reads the ring from its start, so
+                // every boot line goes out once, in order (no boot replay). The
+                // banner only if the 180 s fallback below has not logged it yet.
+                static bool relp_start_logged;   // a failed start is retried every pass: log it once
+                if (!relp_start_logged) ESP_LOGI(TAG, "STA has IP — starting syslog RELP client");
+                relp_start_logged = true;
+                syslog_relp_start(g_cfg.syslog_host, (uint16_t)g_cfg.syslog_port,
+                                  g_cfg.wifi_hostname);
+                if (syslog_relp_running() && !syslog_boot_banner_logged()) syslog_boot_banner();
+            } else
+#endif  // HAL_HAS_SYSLOG_RELP — boards without it build only the UDP branch
+            {
+                ESP_LOGI(TAG, "STA has IP — starting syslog UDP client");
+                syslog_init(g_cfg.syslog_host,
+                            (uint16_t)g_cfg.syslog_port,
+                            g_cfg.wifi_hostname);
+            }
             // V2.5.23: now that the UDP client is up, emit the full config dump
             // so it reaches the rsyslog server (the boot-time copy predates
             // syslog and never leaves the device). One-shot by construction:
@@ -2484,6 +2505,12 @@ void app_main(void) {
         if (g_restart_requested) {
             if (tx_is_idle()) {
                 ESP_LOGW(TAG, "restart requested — TX idle, rebooting in 2s");
+                // V2.8.42: RELP mode — let the sender deliver what is left, incl. the
+                // line above and "OTA SUCCESS" / "config saved" that httpd logs right
+                // after requesting the restart (≤ 61 s; at once in UDP mode).
+#if HAL_HAS_SYSLOG_RELP
+                syslog_relp_drain();
+#endif
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 esp_restart();
             }

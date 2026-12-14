@@ -2,6 +2,7 @@
 #include "hal.h"
 #include "syslog.h"   // V2.4.15: per-line UDP forward in applog_vprintf
 #include "applog_asm.h" // V2.8.32: line reassembly (host-tested)
+#include "applog_ring.h" // V2.8.42: ring read from a stream position (host-tested)
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -432,6 +433,19 @@ uint64_t applog_publish_mark(void (*publish)(const void *arg), const void *arg) 
     const uint64_t mark = s_total;
     xSemaphoreGive(s_mtx);
     return mark;
+}
+
+applog_read_t applog_read_from(uint64_t *from, char *dst, size_t max) {
+    // V2.8.42: the RELP sender's read. Skip (if the position was overwritten) and
+    // copy in ONE mutex hold, so no line appended in between can move the oldest
+    // byte again; no snapshot slot is used, so /log, FTP and the UDP boot replay
+    // are not affected. max is small (2 KB): the hold is one short memcpy.
+    applog_read_t r = { 0, 0, 0 };
+    if (!s_mtx || !s_ring || !from) return r;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    r = applog_ring_read(s_ring, LOG_RING_SIZE, s_total, from, dst, max);
+    xSemaphoreGive(s_mtx);
+    return r;
 }
 
 size_t applog_ring_size(void) {

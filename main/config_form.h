@@ -31,6 +31,7 @@ typedef struct {
     bool has_lorawan;             ///< HAL_HAS_LORAWAN: lora_* keys get strict hex checks
     bool has_carrier_rev_switch;  ///< HAL_HAS_CARRIER_REV_SWITCH: revc_carrier may be 3
     bool has_lora_fem;            ///< HAL_HAS_LORA_FEM: Heltec GC1109 front end (high-power mode)
+    bool has_syslog_relp;         ///< HAL_HAS_SYSLOG_RELP: syslog over RELP can be chosen (V2.8.42)
     uint8_t carrier_rev_fixed;    ///< HAL_REVC_CARRIER_FIXED, 0 = none: carrier stored on non-switch boards
 } config_form_caps_t;
 
@@ -83,6 +84,11 @@ void config_form_changes(const config_t *prev, const config_t *next, char *out, 
  */
 void config_form_unknown_text(const config_form_result_t *res, char *out, size_t out_sz);
 
+/** @brief Syslog transport this build runs (V2.8.42): the stored syslog_proto
+ *         (0 UDP, 1 RELP) where the board has RELP, else 0 — so an NVS value
+ *         copied from another board can never start a sender this build lacks. */
+uint8_t syslog_effective_proto(const config_t *cfg, const config_form_caps_t *caps);
+
 /** @brief This build's capabilities, from hal.h. */
 static inline config_form_caps_t config_form_caps_from_hal(void) {
     config_form_caps_t c = {
@@ -92,6 +98,7 @@ static inline config_form_caps_t config_form_caps_from_hal(void) {
         .has_lorawan           = HAL_HAS_LORAWAN,
         .has_carrier_rev_switch = HAL_HAS_CARRIER_REV_SWITCH,
         .has_lora_fem          = HAL_HAS_LORA_FEM,
+        .has_syslog_relp       = HAL_HAS_SYSLOG_RELP,
 #ifdef HAL_REVC_CARRIER_FIXED
         .carrier_rev_fixed     = HAL_REVC_CARRIER_FIXED,
 #else

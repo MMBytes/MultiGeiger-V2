@@ -18,7 +18,7 @@ See the [releases page](https://github.com/MMBytes/MultiGeiger-V2/releases) for 
 - Optional **GNSS position display** — auto-detected PA1010D or MAX-M10S receiver shows fix, satellites, HDOP, lat/lon (OpenStreetMap link), and altitude on `/status`; display-only (NTP is the sole time source).
 - Per-cycle upload (default 150 s, configurable 10 s – 1 h) to any subset of **nine** public back-ends.
 - **MQTT publish** with 24 Home Assistant Discovery entities, three TLS modes including custom CA.
-- **Remote syslog** (UDP 514, RFC 5424) for centralised log aggregation.
+- **Remote syslog** (RFC 5424) over UDP or, on boards with PSRAM, RELP (TCP, every line confirmed, missed lines sent after an outage).
 - **Hourly FTP/FTPS** upload of the on-device log ring buffer.
 - **CPM history graph** on `/status` — 60-minute and 24-hour inline SVG with gridlines and a `HH:MM` time axis; rolling **cpm5 / cpm15** 5- and 15-minute averages fed to GMCMap and ThingSpeak.
 - **Web UI** at `http://<device>/` — `/config` (settings), `/status` (live metrics + per-target TX stats + per-sensor presence + CPM graph), `/update` (OTA), `/log` (in-memory log ring). On PSRAM boards, ticking **Serve the web UI over HTTPS** on `/config` (off by default; applies after "Save and restart") moves the UI to `https://<device>/` with a per-device self-signed certificate (`/cert.pem` to import, SHA-256 fingerprint on `/`); port 80 then keeps `/log`, `/api/env` and `/cert.pem` plain and redirects everything else.
@@ -135,6 +135,8 @@ Topic layout: `<prefix>/<chip-id>/state` (full state JSON every cycle) plus `<pr
 ### Syslog (V2.4.15)
 
 UDP syslog client (port 514, configurable). **RFC 5424** framing with `local0` facility. Every applog line mirrors to syslog when enabled. Before the wall clock is valid (pre-NTP sync), the timestamp is the NILVALUE `-` — a stock rsyslog collector falls back to its own receive time, correctly dating boot-banner and config-dump lines. Once NTP has synced, the timestamp is local RFC 3339 with a numeric UTC offset (e.g. `2026-06-13T20:45:50+10:00`), matching the in-message device time shown on `/status`. The per-cycle log line reports `syslog udp: tx=N drops=M` so device-side UDP packet loss is visible (V2.5.29).
+
+V2.8.42: on boards with PSRAM the transport can be switched to **RELP** (rsyslog's `imrelp` input, usually port 2514): the node sends its log memory oldest first, the server confirms every line, and after a WiFi or server outage the node sends what the server missed. The per-cycle line is then `syslog relp: state=… backlog=… batches=…`. Keep imrelp's default handling of oversized messages (truncate): a server set to abort the session on them would make the node resend the same batch until the log memory overwrites it.
 
 ### FTP / FTPS log upload (V2.0.x +)
 
@@ -253,7 +255,12 @@ main/                       firmware C sources
   http_server.c             web UI (/, /config, /status, /update, /log, /coredump.elf)
   transmission.c            upload pipeline: Madavi / SC / Radmon / OSM / aqi / GMC / ThingSpeak
   mqtt.c / mqtt_discovery.c MQTT 3.1.1 publish + HA Discovery
-  syslog.c                  RFC 5424 UDP syslog client
+  syslog.c                  RFC 5424 syslog client (UDP; routes to RELP when chosen)
+  syslog_frame.c            RFC 5424 frame of one log line (shared by UDP and RELP)
+  syslog_relp.c             RELP sender task (lwIP transport, drain before a restart)
+  relp_session.c            RELP session: batches, receipts, backoff, drain (pure, host-tested)
+  relp_proto.c / relp_batch.c  RELP frames + reply reader / log lines to one batch
+  applog_ring.c             read the log ring from a stream position
   log_ftp.c                 FTP/FTPS log upload
   net_arp.c                 gratuitous ARP (mesh-AP blackhole prevention)
   periodic.c                housekeeping (PSA refresh + ARP safety-net)

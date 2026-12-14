@@ -14,6 +14,7 @@
 #endif
 #include "tube_types.h"   // V2.6.1: tube_type_name() for the boot config dump
 #include "tube_logic.h"   // guard_effective_us() — single-source guard on/off policy
+#include "config_form.h"  // V2.8.42: syslog_effective_proto() for the syslog dump line
 
 static const char *TAG = "config";
 static const char *NS  = "geiger";
@@ -308,10 +309,14 @@ void config_log_summary(const config_t *cfg) {
              cfg->mqtt_tls_enable,
              (unsigned long)cfg->mqtt_tls_mode, mqtt_tls_str,
              cfg->mqtt_tls_ca[0] ? "<set>" : "<empty>");
-    LOG_PACED("  syslog:           enabled=%d host=%s port=%lu",
+    // V2.8.42: proto = the transport this build runs (a stored RELP is UDP on
+    // boards without it, see syslog_effective_proto()).
+    const config_form_caps_t caps = config_form_caps_from_hal();
+    LOG_PACED("  syslog:           enabled=%d host=%s port=%lu proto=%s",
              cfg->syslog_enable,
              cfg->syslog_host[0] ? cfg->syslog_host : "<empty>",
-             (unsigned long)cfg->syslog_port);
+             (unsigned long)cfg->syslog_port,
+             syslog_effective_proto(cfg, &caps) == 1 ? "relp" : "udp");
     // V2.6.19: standalone SD-logging mode. Fields exist on every board (NVS
     // portability — see config_fields.def), so dumped unconditionally like the
     // other bool pairs above rather than HAL-gated (contrast i2c_pinout, which

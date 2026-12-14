@@ -329,10 +329,15 @@ X_STR (mqtt_tls_ca,        CFG_MQTT_CA_CERT_MAX + 1, "mqtt_tls_ca", "")
 // syslog_enable:  master switch. Off by default — opt-in.
 // syslog_host:    target syslog server (IPv4 or FQDN). Empty also disables.
 // syslog_port:    UDP port. 514 is the standard.
+// syslog_proto:   V2.8.42 transport: 0 = UDP (default), 1 = RELP (TCP, every
+//                 line confirmed, resends after an outage; port 2514 by
+//                 convention). RELP only on boards with HAL_HAS_SYSLOG_RELP;
+//                 elsewhere the form stores 0 and a stored 1 runs UDP.
 
 X_BOOL(syslog_enable,          "syslog_en",   false)
 X_STR (syslog_host,        CFG_SYSLOG_HOST_MAX + 1,  "syslog_h",   "")
 X_U32 (syslog_port,            "syslog_p",    514,      1,       65535)
+X_U8  (syslog_proto,           "syslog_pr",   0,        0,       1)
 
 // --- Heap-guard auto-reboot (V2.5.14 — unattended-node fragmentation safety) -
 //

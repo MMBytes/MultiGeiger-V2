@@ -9,6 +9,56 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.42 — Syslog can now be sent over RELP (TCP): log lines from a WiFi or server outage are sent afterwards
+
+For all boards with PSRAM (not the Heltec WiFi LoRa 32 V2). Only matters on
+nodes with syslog switched on, and only when RELP is chosen; UDP stays the
+default and works exactly as before. No change in how the nodes measure or
+upload their data. RELP together with LoRaWAN (XIAO + Wio-SX1262, Heltec WiFi
+LoRa 32 V4) has not been tested on hardware yet.
+
+1. **New choice in the syslog section of the settings page: Transport UDP or
+   RELP.** RELP is rsyslog's TCP protocol in which the server confirms every
+   log line. The node keeps a position in its log memory up to which the
+   server has confirmed everything, and sends from there, oldest line first.
+   After a WiFi dropout, a server restart or a network problem it reconnects
+   and sends what the server missed, as long as the log memory still holds it
+   (4 MB on boards with 8 MB of PSRAM, about six days of log on the test node;
+   1 MB on boards with 2 MB of PSRAM, about a day and a half). With UDP those
+   lines were lost. The server needs RELP enabled: in rsyslog the package
+   `rsyslog-relp` and an `imrelp` input, usually on port 2514. The settings
+   page shows "Port: 514 for UDP, 2514 for RELP".
+2. **What looks different on the server with RELP.** The lines from the start
+   of a boot arrive in their original order and without the `boot ` prefix
+   that UDP adds to them, before the boot banner. After an outage the missed
+   lines arrive later, in a burst; their real time is the time stamp inside
+   each line. After a broken connection a few lines (at most one batch of up
+   to 64) can arrive twice.
+3. **A planned restart sends the rest of the log first.** Before restarting
+   after a firmware update, a settings save or the reboot button, a node on
+   RELP sends what is still waiting, oldest first. Normally little or nothing
+   is waiting and this adds well under a second; the "OTA SUCCESS" line then
+   reaches the server (also with the backlog of a 20-minute outage on the
+   test node). When the server cannot be reached the restart comes 4 to 16
+   seconds later (measured; about 20 at most). While a large backlog is still
+   being sent the node stops after a minute and restarts; lines not sent by
+   then are lost, as the log memory does not survive a restart. The same holds
+   after a crash or a power cut.
+4. **Quiet when the server misbehaves.** The node logs one "syslog relp:
+   connection lost (reason)" line per outage and, once a new connection has
+   worked for a minute, one "syslog relp: connected, N KB to send" line naming
+   what the outage left to send. A server that keeps accepting and dropping
+   connections causes no further log lines; the node retries after 2, 4, 8, 16
+   and then every 30 seconds. Each upload round's statistics line shows the
+   state: `syslog relp: state=… backlog=… batches=… resent=… reconnects=…`; a
+   server that cannot be reached at all (wrong port, server down) shows as
+   `state=down … last_err=connect failed` there.
+5. **Memory.** With RELP chosen a node uses about 6 KB more internal memory
+   (mostly the sender task) and about 16 KB more PSRAM (measured on the test
+   node). The boot settings dump now also shows `proto=udp` or `proto=relp`.
+
+---
+
 ## V2.8.41 — No more stalls of several seconds when MQTT is stopped while the broker is unreachable
 
 For all boards. Only matters on nodes with MQTT switched on. No change in

@@ -7,7 +7,8 @@
 // Build + run locally: `_test.cmd [filter]` from the repo root (Windows) or
 // `gcc -I test/shim -I main -DBOARD_HELTEC_V2=1 -Wall -Wextra -Werror -std=c11
 // -o test/run test/test_main.c main/history.c main/config_form.c
-// main/ota_guard_logic.c && ./test/run [filter]`
+// main/ota_guard_logic.c main/syslog_frame.c main/applog_ring.c
+// main/relp_proto.c main/relp_batch.c main/relp_session.c && ./test/run [filter]`
 // (Linux/macOS) — the flags and sources are HOST_TEST_CFLAGS / HOST_TEST_SRCS
 // in .github/workflows/_host-test.yml, which CI runs four ways (native,
 // valgrind, ASan+UBSan, -m32) for both build.yml and release.yml.
@@ -60,6 +61,11 @@
 #include "ota_guard_logic.h"  // V2.8.20: OTA rollback probation rule
 #include "auth_lockout.h"     // V2.8.26: admin login lockout rule
 #include "applog_asm.h"       // V2.8.32: log-line reassembly
+#include "syslog_frame.h"     // V2.8.42: RFC 5424 frame shared by UDP and RELP
+#include "applog_ring.h"      // V2.8.42: read the log ring from a stream position
+#include "relp_proto.h"       // V2.8.42: RELP frames and replies
+#include "relp_batch.h"       // V2.8.42: ring bytes -> one RELP batch
+#include "relp_session.h"     // V2.8.42: RELP session, backoff, drain
 
 static int g_failures = 0;
 
@@ -3498,6 +3504,37 @@ static int test_form_revc_v3_with_switch(void) {
     return 1;
 }
 
+// V2.8.42: syslog transport. RELP only where the board has it (PSRAM boards); a stored 1 on any
+// other board runs UDP, and the form cannot store 1 there.
+static int test_form_syslog_proto_default_udp(void) {
+    form_reset();
+    EXPECT_INT(g_form_prev.syslog_proto, 0);
+    return 1;
+}
+
+static int test_form_syslog_proto_forced_udp_without_relp(void) {
+    config_form_caps_t caps = form_caps_none();
+    form_reset();
+    form_apply("syslog_pr=1", &caps);
+    EXPECT_INT(g_form_next.syslog_proto, 0);
+    config_t c = g_form_prev;
+    c.syslog_proto = 1;                        // e.g. NVS from an S3 node
+    EXPECT_INT(syslog_effective_proto(&c, &caps), 0);
+    return 1;
+}
+
+static int test_form_syslog_proto_kept_with_relp(void) {
+    config_form_caps_t caps = form_caps_none();
+    caps.has_syslog_relp = true;
+    form_reset();
+    form_apply("syslog_pr=1", &caps);
+    EXPECT_INT(g_form_next.syslog_proto, 1);
+    EXPECT_INT(syslog_effective_proto(&g_form_next, &caps), 1);
+    form_apply("syslog_pr=0", &caps);
+    EXPECT_INT(g_form_next.syslog_proto, 0);
+    return 1;
+}
+
 static int test_form_revc_out_of_range_rejected(void) {
     // Only 2 and 3 exist; anything else keeps the saved value and is reported.
     static const char *const bad[] = { "revc_carrier=0", "revc_carrier=1",
@@ -5140,6 +5177,1308 @@ static int test_auth_lock_fmt_duration(void) {
 static const char *g_filter = NULL;
 static int g_ran = 0;
 
+// --- V2.8.42: syslog_frame_format (UDP + RELP share one frame builder) ---
+// Expected strings are written from the frame layout <PRI>1 TS HOST geiger - - - PREFIX LINE,
+// PRI = 16*8 + severity (local0): E 131, W 132, I/other 134, D/V 135.
+
+static int frame_of(const char *line, const char *prefix, const char *ts, char *buf, size_t size) {
+    return syslog_frame_format(buf, size, ts, "MultiGeiger1", prefix, line, strlen(line));
+}
+
+static int test_syslog_frame_golden_info(void) {
+    char b[256];
+    const int n = frame_of("I (26-12-15 10:00:00.000) tx: ok\n", "", "2026-12-15T10:00:00+01:00", b, sizeof(b));
+    EXPECT_STREQ(b, "<134>1 2026-12-15T10:00:00+01:00 MultiGeiger1 geiger - - - I (26-12-15 10:00:00.000) tx: ok");
+    EXPECT_INT(n, (int)strlen(b));
+    return 1;
+}
+
+static int test_syslog_frame_golden_error(void) {
+    char b[256];
+    frame_of("E (1234) x: bad", "", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<131>1 - MultiGeiger1 geiger - - - E (1234) x: bad");
+    return 1;
+}
+
+static int test_syslog_frame_golden_warn(void) {
+    char b[256];
+    frame_of("W (1234) x: hm", "", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<132>1 - MultiGeiger1 geiger - - - W (1234) x: hm");
+    return 1;
+}
+
+static int test_syslog_frame_golden_debug_verbose(void) {
+    char b[256];
+    frame_of("D (1) x: d", "", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<135>1 - MultiGeiger1 geiger - - - D (1) x: d");
+    frame_of("V (1) x: v", "", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<135>1 - MultiGeiger1 geiger - - - V (1) x: v");
+    frame_of("plain text", "", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<134>1 - MultiGeiger1 geiger - - - plain text");
+    return 1;
+}
+
+static int test_syslog_frame_golden_prefix_boot(void) {
+    char b[256];
+    frame_of("I (5) lorawan: join attempt", "boot ", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<134>1 - MultiGeiger1 geiger - - - boot I (5) lorawan: join attempt");
+    return 1;
+}
+
+static int test_syslog_frame_golden_nilvalue_ts(void) {
+    char b[256];
+    frame_of("I (5) a: b", "", "-", b, sizeof(b));
+    EXPECT_TRUE(strncmp(b, "<134>1 - MultiGeiger1 ", 22) == 0);
+    return 1;
+}
+
+static int test_syslog_frame_golden_strips_crlf(void) {
+    char b[256];
+    frame_of("I (5) a: b\r\n\n", "", "-", b, sizeof(b));
+    EXPECT_STREQ(b, "<134>1 - MultiGeiger1 geiger - - - I (5) a: b");
+    return 1;
+}
+
+static int test_syslog_frame_golden_empty_line_no_frame(void) {
+    char b[256] = "untouched";
+    EXPECT_INT(frame_of("\r\n", "", "-", b, sizeof(b)), 0);
+    EXPECT_INT(frame_of("", "", "-", b, sizeof(b)), 0);
+    return 1;
+}
+
+static int test_syslog_frame_golden_clamped(void) {
+    // 1180-char line into the UDP path's 1200 B buffer: the full frame is longer, so it is cut
+    // to 1199 bytes, which are the first 1199 bytes of the uncut frame.
+    static char line[1181], b[1200], full[2000];
+    line[0] = 'I';
+    memset(line + 1, 'x', 1179);
+    line[1180] = 0;
+    const int n = frame_of(line, "", "-", b, sizeof(b));
+    const int nf = snprintf(full, sizeof(full), "<134>1 - MultiGeiger1 geiger - - - %s", line);
+    EXPECT_INT(n, 1199);
+    EXPECT_TRUE(nf > 1199);
+    EXPECT_INT((int)strlen(b), 1199);
+    EXPECT_TRUE(memcmp(b, full, 1199) == 0);
+    return 1;
+}
+
+// --- V2.8.42: applog_ring_read (ring copy from a stream position) ---
+// A tiny test ring with its own append (applog.c's ring_append() is static): byte number p of the
+// stream is the character 'a' + p % 26, so every copied byte can be checked against its position.
+
+#define TRING 16
+typedef struct { char buf[TRING]; uint64_t total; } tring_t;
+
+static void tring_append(tring_t *r, size_t n) {
+    for (size_t i = 0; i < n; i++, r->total++) r->buf[r->total % TRING] = (char)('a' + r->total % 26);
+}
+
+static int tring_bytes_ok(const char *dst, size_t got, uint64_t from) {
+    for (size_t i = 0; i < got; i++) {
+        if (dst[i] != (char)('a' + (from + i) % 26)) return 0;
+    }
+    return 1;
+}
+
+static int test_ring_read_not_wrapped(void) {
+    tring_t r = {{0}, 0};
+    tring_append(&r, 10);
+    char d[32];
+    uint64_t from = 3;
+    applog_read_t rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+    EXPECT_INT(rd.got, 7);
+    EXPECT_INT(rd.lost, 0);
+    EXPECT_INT(rd.total, 10);
+    EXPECT_INT(from, 3);                       // the copy does not move the position
+    EXPECT_TRUE(tring_bytes_ok(d, rd.got, 3));
+    return 1;
+}
+
+static int test_ring_read_wrapped_copy_across_end(void) {
+    tring_t r = {{0}, 0};
+    tring_append(&r, 30);                      // oldest = 14, ring end between stream 15 and 16
+    char d[32];
+    uint64_t from = 14;
+    applog_read_t rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+    EXPECT_INT(rd.got, 16);
+    EXPECT_INT(rd.lost, 0);
+    EXPECT_TRUE(tring_bytes_ok(d, rd.got, 14));
+    char small[5];                             // max smaller than what is there
+    from = 14;
+    rd = applog_ring_read(r.buf, TRING, r.total, &from, small, sizeof(small));
+    EXPECT_INT(rd.got, 5);
+    EXPECT_TRUE(tring_bytes_ok(small, rd.got, 14));
+    return 1;
+}
+
+static int test_ring_read_from_equals_total(void) {
+    tring_t r = {{0}, 0};
+    tring_append(&r, 20);
+    char d[8];
+    uint64_t from = 20;
+    applog_read_t rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+    EXPECT_INT(rd.got, 0);
+    EXPECT_INT(rd.lost, 0);
+    from = 25;                                 // beyond total: nothing to copy
+    rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+    EXPECT_INT(rd.got, 0);
+    EXPECT_INT(rd.lost, 0);
+    return 1;
+}
+
+static int test_ring_read_overrun_skips_and_copies(void) {
+    tring_t r = {{0}, 0};
+    tring_append(&r, 3 * TRING);
+    char d[64];
+    uint64_t from = 0;
+    applog_read_t rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+    EXPECT_INT(rd.lost, 2 * TRING);
+    EXPECT_INT(from, 2 * TRING);               // moved to the oldest byte by the skip
+    EXPECT_INT(rd.got, TRING);
+    EXPECT_TRUE(tring_bytes_ok(d, rd.got, 2 * TRING));
+    return 1;
+}
+
+static int test_ring_read_overrun_with_writer(void) {
+    // A writer keeps appending between reads; the reader starts one ring behind and must never
+    // get a byte older than the oldest one in the ring at the time of its read.
+    tring_t r = {{0}, 0};
+    tring_append(&r, TRING);
+    uint64_t from = 0;
+    char d[8];
+    for (int k = 0; k < 10; k++) {
+        tring_append(&r, 3);                   // writer between two reads
+        applog_read_t rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+        const uint64_t oldest = r.total - TRING;
+        EXPECT_TRUE(from >= oldest);
+        EXPECT_TRUE(tring_bytes_ok(d, rd.got, from));
+        from += rd.got;                        // as if confirmed
+    }
+    return 1;
+}
+
+static int test_ring_read_exact_ring_size(void) {
+    tring_t r = {{0}, 0};
+    tring_append(&r, TRING);                   // total == ring size: oldest is 0, nothing lost
+    char d[32];
+    uint64_t from = 0;
+    applog_read_t rd = applog_ring_read(r.buf, TRING, r.total, &from, d, sizeof(d));
+    EXPECT_INT(rd.lost, 0);
+    EXPECT_INT(rd.got, TRING);
+    EXPECT_TRUE(tring_bytes_ok(d, rd.got, 0));
+    return 1;
+}
+
+// --- V2.8.42: RELP frame builder and reply reader ---
+
+static int test_relp_frame_syslog(void) {
+    char b[64];
+    const int n = relp_build_frame(b, sizeof(b), 2, "syslog", "<134>1 x", 8);
+    EXPECT_INT(n, (int)strlen("2 syslog 8 <134>1 x\n"));
+    EXPECT_TRUE(memcmp(b, "2 syslog 8 <134>1 x\n", (size_t)n) == 0);
+    return 1;
+}
+
+static int test_relp_frame_close_no_data(void) {
+    char b[32];
+    const int n = relp_build_frame(b, sizeof(b), 5, "close", "", 0);
+    EXPECT_INT(n, 10);
+    EXPECT_TRUE(memcmp(b, "5 close 0\n", 10) == 0);
+    return 1;
+}
+
+static int test_relp_frame_too_small_buf(void) {
+    char b[10];
+    EXPECT_INT(relp_build_frame(b, sizeof(b), 2, "syslog", "abcdefgh", 8), -1);
+    return 1;
+}
+
+// Feed a whole string once; returns the kind and the outputs.
+static relp_rsp_kind_t rd_once(relp_reader_t *r, const char *in, size_t *used, uint32_t *txnr,
+                               const char **d, size_t *dl, size_t maxr) {
+    return relp_reader_feed(r, in, strlen(in), used, txnr, d, dl, maxr);
+}
+
+static int test_relp_reader_one_rsp(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, "3 rsp 6 200 OK\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_OK);
+    EXPECT_INT(used, 15);
+    EXPECT_INT(tx, 3);
+    EXPECT_INT(dl, 6);
+    EXPECT_TRUE(memcmp(d, "200 OK", 6) == 0);
+    return 1;
+}
+
+static int test_relp_reader_two_in_one_read(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    const char *in = "3 rsp 6 200 OK\n4 rsp 6 200 OK\n";
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(relp_reader_feed(&r, in, strlen(in), &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_OK);
+    EXPECT_INT(tx, 3);
+    EXPECT_INT(used, 15);
+    size_t used2 = 0;
+    EXPECT_INT(relp_reader_feed(&r, in + used, strlen(in) - used, &used2, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_OK);
+    EXPECT_INT(tx, 4);
+    EXPECT_INT(used + used2, strlen(in));
+    return 1;
+}
+
+static int test_relp_reader_split_across_reads(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    const char *in = "12 rsp 6 200 OK\n";
+    size_t dl = 0; uint32_t tx = 0; const char *d = NULL;
+    for (size_t i = 0; i < strlen(in); i++) {
+        size_t used = 0;
+        const relp_rsp_kind_t k = relp_reader_feed(&r, in + i, 1, &used, &tx, &d, &dl, RELP_REPLY_MAX);
+        EXPECT_INT(used, 1);
+        EXPECT_INT(k, i + 1 < strlen(in) ? RELP_RSP_NONE : RELP_RSP_OK);
+    }
+    EXPECT_INT(tx, 12);
+    return 1;
+}
+
+static int test_relp_reader_serverclose(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 0; uint32_t tx = 9; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, "0 serverclose 0\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_SERVERCLOSE);
+    EXPECT_INT(tx, 0);
+    return 1;
+}
+
+static int test_relp_reader_non200(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, "2 rsp 20 500 command disabled\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_ERR);
+    EXPECT_INT(tx, 2);
+    return 1;
+}
+
+static int test_relp_reader_varying_text_after_200(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, "2 rsp 3 200\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_OK);
+    relp_reader_reset(&r);
+    EXPECT_INT(rd_once(&r, "2 rsp 12 200 accepted\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_OK);
+    return 1;
+}
+
+static int test_relp_reader_rsp_no_data(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 9; uint32_t tx = 0; const char *d = NULL;
+    // The reply to `close` has no data, so no "200": the reader reports ERR (the close path ignores replies).
+    const relp_rsp_kind_t k = rd_once(&r, "7 rsp 0\n", &used, &tx, &d, &dl, RELP_REPLY_MAX);
+    EXPECT_INT(k, RELP_RSP_ERR);             // no "200" in the data
+    EXPECT_INT(tx, 7);
+    EXPECT_INT(dl, 0);
+    EXPECT_INT(used, 8);
+    return 1;
+}
+
+static int test_relp_reader_over_max_reply(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, "2 rsp 300 200 OK", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_PROTO_ERR);
+    return 1;
+}
+
+static int test_relp_reader_garbage(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, "HTTP/1.1 400 Bad\r\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_PROTO_ERR);
+    relp_reader_reset(&r);
+    EXPECT_INT(rd_once(&r, "2 syslog 3 abc\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_PROTO_ERR);
+    relp_reader_reset(&r);
+    EXPECT_INT(rd_once(&r, "1234567890 rsp 6 200 OK\n", &used, &tx, &d, &dl, RELP_REPLY_MAX), RELP_RSP_PROTO_ERR);
+    return 1;
+}
+
+static int test_relp_reader_returns_open_data(void) {
+    relp_reader_t r; relp_reader_reset(&r);
+    char frame[160];
+    const char *data = "200 OK\nrelp_version=0\nrelp_software=x\ncommands=syslog";
+    snprintf(frame, sizeof(frame), "1 rsp %u %s\n", (unsigned)strlen(data), data);
+    size_t used = 0, dl = 0; uint32_t tx = 0; const char *d = NULL;
+    EXPECT_INT(rd_once(&r, frame, &used, &tx, &d, &dl, RELP_OPEN_REPLY_MAX), RELP_RSP_OK);
+    EXPECT_INT(dl, strlen(data));
+    EXPECT_TRUE(memcmp(d, data, dl) == 0);
+    EXPECT_TRUE(relp_open_reply_ok(d, dl));
+    return 1;
+}
+
+static int test_relp_open_reply_ok(void) {
+    const char *a = "200 OK\nrelp_version=0\nrelp_software=librelp,1.11.0,https://x\ncommands=syslog";
+    EXPECT_TRUE(relp_open_reply_ok(a, strlen(a)));
+    const char *b = "200 OK\ncommands=foo,syslog\nrelp_version=1";
+    EXPECT_TRUE(relp_open_reply_ok(b, strlen(b)));
+    return 1;
+}
+
+static int test_relp_open_reply_ok_missing_version(void) {
+    const char *a = "200 OK\nrelp_software=x\ncommands=syslog";
+    EXPECT_TRUE(!relp_open_reply_ok(a, strlen(a)));
+    return 1;
+}
+
+static int test_relp_open_reply_ok_missing_syslog(void) {
+    const char *a = "200 OK\nrelp_version=0\ncommands=foo";
+    EXPECT_TRUE(!relp_open_reply_ok(a, strlen(a)));
+    const char *b = "200 OK\nrelp_version=0\ncommands=syslogx";
+    EXPECT_TRUE(!relp_open_reply_ok(b, strlen(b)));
+    return 1;
+}
+
+// --- V2.8.42: relp_batch_build ---
+// bt_frame() walks the wire buffer: returns the TXNR and the syslog message of frame number k.
+
+static int bt_frame(const char *out, size_t out_len, int k, unsigned *txnr, char *msg, size_t msg_sz) {
+    size_t i = 0;
+    for (int f = 0; i < out_len; f++) {
+        unsigned tx = 0, len = 0;
+        int hdr = 0;
+        char cmd[16];
+        if (sscanf(out + i, "%u %15s %u%n", &tx, cmd, &len, &hdr) != 3 || strcmp(cmd, "syslog") != 0) return 0;
+        const size_t data = i + (size_t)hdr + 1;
+        if (f == k) {
+            *txnr = tx;
+            const size_t n = len < msg_sz - 1 ? len : msg_sz - 1;
+            memcpy(msg, out + data, n);
+            msg[n] = 0;
+            return 1;
+        }
+        i = data + len + 1;
+    }
+    return 0;
+}
+
+static char g_bt_frame[RELP_FRAME_MAX];   // frame scratch (the session's, on the node)
+
+static relp_batch_t bt_build(char *out, size_t out_sz, const char *in, bool full, uint64_t lost) {
+    return relp_batch_build(out, out_sz, g_bt_frame, sizeof(g_bt_frame), in, strlen(in), full, lost, 2, "-", "H");
+}
+
+static int test_batch_three_lines(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    const char *in = "I (1) a: one\nW (2) b: two\nI (3) c: three\n";
+    relp_batch_t b = bt_build(out, sizeof(out), in, false, 0);
+    EXPECT_INT(b.n_frames, 3);
+    EXPECT_INT(b.ring_bytes, strlen(in));
+    EXPECT_TRUE(!b.has_marker && !b.cut);
+    unsigned tx; char m[128];
+    EXPECT_TRUE(bt_frame(out, b.out_len, 1, &tx, m, sizeof(m)));
+    EXPECT_INT(tx, 3);
+    EXPECT_STREQ(m, "<132>1 - H geiger - - - W (2) b: two");
+    return 1;
+}
+
+static int test_batch_partial_tail_left(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    relp_batch_t b = bt_build(out, sizeof(out), "I (1) a: one\nI (2) b: half", false, 0);
+    EXPECT_INT(b.n_frames, 1);
+    EXPECT_INT(b.ring_bytes, 13);            // stops after the last '\n'
+    return 1;
+}
+
+static int test_batch_cap_64_lines(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    static char in[2048];
+    in[0] = 0;
+    for (int i = 0; i < 100; i++) strcat(in, "x\n");   // 100 one-char lines
+    relp_batch_t b = bt_build(out, sizeof(out), in, false, 0);
+    EXPECT_INT(b.n_frames, RELP_BATCH_LINES_MAX);
+    EXPECT_INT(b.ring_bytes, 2 * RELP_BATCH_LINES_MAX);
+    return 1;
+}
+
+static int test_batch_cap_2048_bytes(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    static char in[3000];
+    in[0] = 0;
+    const char *L = "I (1) tag: ................................................................................\n";
+    const size_t ll = strlen(L);                 // 92 B
+    for (int i = 0; i < 30; i++) strcat(in, L);
+    relp_batch_t b = bt_build(out, sizeof(out), in, false, 0);
+    EXPECT_TRUE(b.ring_bytes <= RELP_BATCH_RING_MAX);
+    EXPECT_INT(b.ring_bytes, (RELP_BATCH_RING_MAX / ll) * ll);   // whole lines that fit in 2048 ring bytes
+    EXPECT_INT(b.n_frames, RELP_BATCH_RING_MAX / ll);
+    return 1;
+}
+
+static int test_batch_ends_before_line_that_does_not_fit(void) {
+    char out[120];                           // room for one frame of these lines, not two
+    const char *in = "I (1) a: first line here\nI (2) b: second line here\n";
+    relp_batch_t b = relp_batch_build(out, sizeof(out), g_bt_frame, sizeof(g_bt_frame), in, strlen(in), false, 0, 2, "-", "H");
+    EXPECT_INT(b.n_frames, 1);
+    EXPECT_INT(b.ring_bytes, strlen("I (1) a: first line here\n"));
+    EXPECT_TRUE(b.out_len <= sizeof(out));
+    return 1;
+}
+
+static int test_batch_64_short_lines_fit_out_max(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    static char in[2048];
+    in[0] = 0;
+    for (int i = 0; i < 64; i++) strcat(in, "I (12345678) syslog: ab\n");   // 24 B each, 1536 B total
+    relp_batch_t b = relp_batch_build(out, sizeof(out), g_bt_frame, sizeof(g_bt_frame), in, strlen(in), false, 0, 999999, "2026-12-15T10:00:00+01:00", "esp32-1234567-long-hostnam");   // 26 chars, a long real-world host name
+    EXPECT_INT(b.n_frames, 64);
+    EXPECT_INT(b.ring_bytes, strlen(in));
+    return 1;
+}
+
+static int test_batch_cut_when_full_without_newline(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    static char in[RELP_BATCH_RING_MAX + 1];
+    memset(in, 'y', RELP_BATCH_RING_MAX);
+    in[0] = 'I';
+    in[RELP_BATCH_RING_MAX] = 0;
+    relp_batch_t b = bt_build(out, sizeof(out), in, true, 0);
+    EXPECT_INT(b.n_frames, 1);
+    EXPECT_INT(b.ring_bytes, RELP_BATCH_CUT);
+    EXPECT_TRUE(b.cut);
+    return 1;
+}
+
+static int test_batch_incomplete_line_no_frames(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    relp_batch_t b = bt_build(out, sizeof(out), "I (1) still being wri", false, 0);
+    EXPECT_INT(b.n_frames, 0);
+    EXPECT_INT(b.ring_bytes, 0);
+    EXPECT_INT(b.out_len, 0);
+    return 1;
+}
+
+static int test_batch_empty_line_counts_bytes(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    relp_batch_t b = bt_build(out, sizeof(out), "I (1) a: x\n\nI (2) b: y\n", false, 0);
+    EXPECT_INT(b.n_frames, 2);
+    EXPECT_INT(b.ring_bytes, 11 + 1 + 11);
+    unsigned tx; char m[64];
+    EXPECT_TRUE(bt_frame(out, b.out_len, 1, &tx, m, sizeof(m)));
+    EXPECT_INT(tx, 3);                       // TXNR has no gap for the empty line
+    return 1;
+}
+
+static int test_batch_only_empty_lines(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    relp_batch_t b = bt_build(out, sizeof(out), "\n\r\n\n", false, 0);
+    EXPECT_INT(b.n_frames, 0);
+    EXPECT_INT(b.ring_bytes, 4);
+    return 1;
+}
+
+static int test_batch_marker_first(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    relp_batch_t b = bt_build(out, sizeof(out), "I (1) a: x\n", false, 300);
+    EXPECT_TRUE(b.has_marker);
+    EXPECT_INT(b.n_frames, 2);
+    EXPECT_INT(b.ring_bytes, 11);
+    unsigned tx; char m[160];
+    EXPECT_TRUE(bt_frame(out, b.out_len, 0, &tx, m, sizeof(m)));
+    EXPECT_INT(tx, 2);
+    EXPECT_TRUE(strstr(m, " - - - relp: 300 bytes of log were overwritten before they could be sent") != NULL);
+    // Marker alone when nothing else is complete yet.
+    b = bt_build(out, sizeof(out), "I (1) half", false, 300);
+    EXPECT_INT(b.n_frames, 1);
+    EXPECT_TRUE(b.has_marker);
+    EXPECT_INT(b.ring_bytes, 0);
+    return 1;
+}
+
+static int test_batch_txnr_sequence(void) {
+    static char out[RELP_BATCH_OUT_MAX];
+    relp_batch_t b = relp_batch_build(out, sizeof(out), g_bt_frame, sizeof(g_bt_frame), "a\nb\nc\n", 6, false, 0, 40, "-", "H");
+    EXPECT_INT(b.n_frames, 3);
+    unsigned tx; char m[64];
+    for (int k = 0; k < 3; k++) {
+        EXPECT_TRUE(bt_frame(out, b.out_len, k, &tx, m, sizeof(m)));
+        EXPECT_INT(tx, 40 + k);
+    }
+    return 1;
+}
+
+// --- V2.8.42: relp_session with a scripted server and a fake clock ---
+// fk_t is the whole world of a session: a log ring the test writes lines into, a clock that only
+// moves when the session waits (recv/connect timeouts, or the test advancing it), and a server that
+// parses every frame the session sends and answers according to its settings.
+
+typedef struct {
+    uint64_t now;
+    char     ring[8192];
+    size_t   ring_size;
+    uint64_t total;
+    // server behaviour
+    int      connect_fail_left;   // next N connects fail
+    bool     open_mute;           // never answer `open`
+    bool     mute;                // never answer `syslog`
+    int      drop_after;          // close the connection at this syslog frame of a session (0 = never)
+    bool     drop_always;         // keep doing that in every session
+    int      drop_at_send;        // close the connection at this syslog send (batch) of every session (0 = never)
+    bool     wrong_txnr, non200, short_write;
+    int      serverclose_after;   // after answering this many syslog frames, send serverclose + close
+    uint64_t reply_delay_ms;      // receipts become readable this long after the send
+    bool     drain_req;
+    uint64_t drain_at;            // drain_poll() turns true once the clock reaches this (0 = never)
+    bool     late;                // receipts readable only by a recv that starts at/after rx_visible_at
+    // connection state
+    bool     up, eof;
+    char     rx[4096];
+    size_t   rx_len;
+    uint64_t rx_visible_at;
+    int      sess_frames, sess_sends;
+    // what the server saw
+    int      connects, closes, opens, close_cmds, frames;
+    unsigned last_open_txnr, last_syslog_txnr, close_txnr;
+    char     msgs[400][200];
+    int      nmsgs;
+} fk_t;
+
+static fk_t *g_fk;
+
+static void fk_init(fk_t *f) {
+    memset(f, 0, sizeof(*f));
+    f->ring_size = sizeof(f->ring);
+    f->now = 1000000;
+    g_fk = f;
+}
+
+static void fk_log(fk_t *f, const char *line) {
+    for (const char *p = line; *p; p++, f->total++) f->ring[f->total % f->ring_size] = *p;
+}
+
+static void fk_queue(fk_t *f, const char *txt) {
+    const size_t n = strlen(txt);
+    if (f->rx_len + n < sizeof(f->rx)) {
+        memcpy(f->rx + f->rx_len, txt, n);
+        f->rx_len += n;
+    }
+}
+
+static int fk_connect(void *ctx, uint32_t t) {
+    fk_t *f = ctx;
+    (void)t;
+    f->connects++;
+    if (f->connect_fail_left > 0) { f->connect_fail_left--; return -1; }
+    f->up = true; f->eof = false; f->rx_len = 0; f->sess_frames = 0; f->sess_sends = 0;
+    return 0;
+}
+
+static int fk_send(void *ctx, const char *raw, size_t n) {
+    fk_t *f = ctx;
+    // Like lwIP send(): n bytes, no NUL. The parsing below uses string functions,
+    // so work on a terminated copy (valgrind: reading past the frame otherwise).
+    static char b[RELP_BATCH_OUT_MAX + 1];
+    if (n >= sizeof(b)) return -1;
+    memcpy(b, raw, n);
+    b[n] = 0;
+    if (!f->up || f->eof) return -1;
+    if (f->drop_at_send && strstr(b, " syslog ") && ++f->sess_sends == f->drop_at_send) {
+        f->eof = true;                         // the server drops this batch unanswered
+        return (int)n;
+    }
+    size_t i = 0;
+    while (i < n) {
+        unsigned tx = 0, len = 0; int hdr = 0; char cmd[32];
+        if (sscanf(b + i, "%u %31s %u%n", &tx, cmd, &len, &hdr) != 3) return -1;
+        const char *data = b + i + hdr + (len ? 1 : 0);
+        char reply[160];
+        if (strcmp(cmd, "syslog") == 0) f->last_syslog_txnr = tx;
+        if (strcmp(cmd, "close") == 0) f->close_txnr = tx;
+        if (strcmp(cmd, "open") == 0) {
+            f->opens++; f->last_open_txnr = tx;
+            if (!f->open_mute) {
+                const char *d = "200 OK\nrelp_version=0\nrelp_software=fake\ncommands=syslog";
+                snprintf(reply, sizeof(reply), "%u rsp %u %s\n", tx, (unsigned)strlen(d), d);
+                fk_queue(f, reply);
+            }
+        } else if (strcmp(cmd, "syslog") == 0) {
+            f->frames++; f->sess_frames++;
+            if (f->nmsgs < 400) {
+                const size_t m = len < 199 ? len : 199;
+                memcpy(f->msgs[f->nmsgs], data, m); f->msgs[f->nmsgs][m] = 0; f->nmsgs++;
+            }
+            if (f->drop_after && f->sess_frames == f->drop_after) {
+                f->eof = true;
+                if (!f->drop_always) f->drop_after = 0;
+                break;
+            }
+            if (!f->mute && !f->eof) {
+                if (f->non200) snprintf(reply, sizeof(reply), "%u rsp 20 500 command disabled\n", tx);
+                else snprintf(reply, sizeof(reply), "%u rsp 6 200 OK\n", f->wrong_txnr ? tx + 1 : tx);
+                fk_queue(f, reply);
+                if (f->serverclose_after && f->sess_frames == f->serverclose_after) {
+                    fk_queue(f, "0 serverclose 0\n");
+                    f->eof = true;
+                    f->serverclose_after = 0;
+                }
+            }
+        } else if (strcmp(cmd, "close") == 0) {
+            f->close_cmds++;
+            snprintf(reply, sizeof(reply), "%u rsp 0\n", tx);
+            fk_queue(f, reply);
+            fk_queue(f, "0 serverclose 0\n");
+            f->eof = true;
+        }
+        i += (size_t)hdr + (len ? 1 + len : 0) + 1;
+    }
+    f->rx_visible_at = f->now + f->reply_delay_ms;
+    return f->short_write ? (int)n - 1 : (int)n;
+}
+
+static int fk_recv(void *ctx, char *b, size_t n, uint32_t t) {
+    fk_t *f = ctx;
+    // Data that becomes readable during this wait is delivered then — unless `late`, where only a
+    // recv starting at or after that moment sees it (exercises the session's last look at the limit).
+    if (f->rx_len > 0 && f->rx_visible_at > f->now && f->now + t >= f->rx_visible_at && !f->late) f->now = f->rx_visible_at;
+    if (f->rx_len > 0 && f->rx_visible_at <= f->now) {
+        const size_t m = f->rx_len < n ? f->rx_len : n;
+        memcpy(b, f->rx, m);
+        memmove(f->rx, f->rx + m, f->rx_len - m);
+        f->rx_len -= m;
+        return (int)m;
+    }
+    if (f->eof || !f->up) return -1;
+    f->now += t;
+    return 0;
+}
+
+static void fk_close(void *ctx) { fk_t *f = ctx; f->up = false; f->eof = false; f->rx_len = 0; f->closes++; }
+static applog_read_t fk_read(void *ctx, uint64_t *from, char *dst, size_t max) {
+    fk_t *f = ctx;
+    return applog_ring_read(f->ring, f->ring_size, f->total, from, dst, max);
+}
+static uint64_t fk_now(void *ctx) { return ((fk_t *)ctx)->now; }
+static const char *fk_ts(void *ctx) { (void)ctx; return "-"; }
+static bool fk_drain(void *ctx) {
+    const fk_t *f = ctx;
+    return f->drain_req || (f->drain_at && f->now >= f->drain_at);
+}
+
+static relp_io_t fk_io(fk_t *f) {
+    relp_io_t io = { fk_connect, fk_send, fk_recv, fk_close, fk_read, fk_now, fk_ts, fk_drain, f };
+    return io;
+}
+
+// One step; the waits it asks for are applied to the fake clock. Returns the wait.
+static uint32_t fk_step(relp_sess_t *s, relp_log_req_t *lr) {
+    uint32_t kb = 0;
+    relp_log_req_t dummy;
+    const uint32_t w = relp_sess_step(s, lr ? lr : &dummy, &kb);
+    g_fk->now += w;
+    return w;
+}
+
+static relp_sess_t g_rs;   // big (buffers inside): static, not on the stack
+
+static int test_relp_open_then_batch_confirmed(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\nI (2) b: two\nI (3) c: three\n");
+    relp_sess_init(&g_rs, &io, "H", "V2.8.42");
+    fk_step(&g_rs, NULL);                      // connect + open
+    EXPECT_INT(g_rs.state, RELP_ST_IDLE);
+    EXPECT_INT(f.last_open_txnr, 1);
+    fk_step(&g_rs, NULL);                      // batch + receipts
+    EXPECT_INT(g_rs.acked_off, f.total);
+    EXPECT_INT(f.frames, 3);
+    EXPECT_TRUE(strstr(f.msgs[2], "c: three") != NULL);
+    EXPECT_INT(relp_sess_stats(&g_rs).batches, 1);
+    return 1;
+}
+
+static int test_relp_resend_from_acked_after_error(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\nI (2) b: two\nI (3) c: three\n");
+    f.drop_after = 2;                          // server dies at the 2nd frame of the first session
+    relp_sess_init(&g_rs, &io, "H", "V2.8.42");
+    fk_step(&g_rs, NULL);
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(g_rs.acked_off, 0);
+    EXPECT_INT(relp_sess_stats(&g_rs).resent, 1);
+    for (int i = 0; i < 4 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);   // wait, reconnect, resend
+    EXPECT_INT(g_rs.acked_off, f.total);
+    EXPECT_INT(f.last_open_txnr, 1);           // new session starts at TXNR 1
+    EXPECT_INT(f.frames, 2 + 3);
+    EXPECT_TRUE(strstr(f.msgs[2], "a: one") != NULL);   // the same lines again
+    EXPECT_TRUE(strstr(f.msgs[4], "c: three") != NULL);
+    return 1;
+}
+
+static int test_relp_receipt_timeout_30s(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.mute = true;
+    const uint64_t t0 = f.now;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_TRUE(f.now - t0 >= RELP_RECEIPT_TIMEOUT_MS);
+    EXPECT_TRUE(f.now - t0 < RELP_RECEIPT_TIMEOUT_MS + 2000);
+    EXPECT_INT(g_rs.acked_off, 0);
+    return 1;
+}
+
+static int test_relp_receipt_in_socket_beats_timeout(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.reply_delay_ms = RELP_RECEIPT_TIMEOUT_MS;  // receipt readable exactly at the limit...
+    f.late = true;                             // ...and only to a recv that starts there: the last look
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    EXPECT_INT(g_rs.state, RELP_ST_IDLE);
+    return 1;
+}
+
+static int test_relp_open_reply_timeout_10s(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.open_mute = true;
+    relp_sess_init(&g_rs, &io, "H", "V");
+    const uint64_t t0 = f.now;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_TRUE(f.now - t0 >= RELP_OPEN_TIMEOUT_MS);
+    EXPECT_TRUE(f.now - t0 < RELP_OPEN_TIMEOUT_MS + 2000);
+    EXPECT_INT(f.closes, 1);
+    return 1;
+}
+
+static int test_relp_serverclose_counts_and_reconnects(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\nI (2) b: two\n");
+    f.serverclose_after = 1;
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(relp_sess_stats(&g_rs).srvclose, 1);
+    EXPECT_INT(g_rs.acked_off, 0);             // batch not fully confirmed
+    for (int i = 0; i < 4 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    EXPECT_INT(relp_sess_stats(&g_rs).reconnects, 1);
+    return 1;
+}
+
+static int test_relp_idle_poll_sees_serverclose(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_IDLE);
+    fk_queue(&f, "0 serverclose 0\n"); f.eof = true;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(relp_sess_stats(&g_rs).srvclose, 1);
+    return 1;
+}
+
+static int test_relp_idle_poll_sees_eof(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    f.eof = true;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(relp_sess_stats(&g_rs).srvclose, 0);
+    return 1;
+}
+
+static int test_relp_wrong_txnr_is_error(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.wrong_txnr = true;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(g_rs.acked_off, 0);
+    return 1;
+}
+
+static int test_relp_non200_is_error(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.non200 = true;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(g_rs.acked_off, 0);
+    return 1;
+}
+
+static int test_relp_short_write_is_error(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.short_write = true;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(g_rs.acked_off, 0);
+    return 1;
+}
+
+static int test_relp_backoff_doubles_to_30s(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.connect_fail_left = 1000;
+    relp_sess_init(&g_rs, &io, "H", "V");
+    const uint32_t want[] = { 2000, 4000, 8000, 16000, 30000, 30000 };
+    int k = 0;
+    for (int i = 0; i < 40 && k < 6; i++) {
+        const uint32_t w = fk_step(&g_rs, NULL);
+        if (w > RELP_IDLE_WAIT_MS) { EXPECT_INT(w, want[k]); k++; }
+    }
+    EXPECT_INT(k, 6);
+    EXPECT_INT(relp_backoff_next(2000), 4000);
+    EXPECT_INT(relp_backoff_next(16000), 30000);
+    EXPECT_INT(relp_backoff_next(30000), 30000);
+    return 1;
+}
+
+static int test_relp_backoff_not_reset_without_confirmed_batch(void) {
+    // A server that accepts every session and drops it at the first line: the waits keep growing,
+    // and the node never logs "connected".
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    f.drop_after = 1; f.drop_always = true;
+    relp_sess_init(&g_rs, &io, "H", "V");
+    const uint32_t want[] = { 2000, 4000, 8000, 16000, 30000, 30000 };
+    int k = 0;
+    for (int i = 0; i < 60 && k < 6; i++) {
+        relp_log_req_t lr = RELP_LOG_NONE;
+        const uint32_t w = fk_step(&g_rs, &lr);
+        EXPECT_TRUE(lr != RELP_LOG_CONNECTED);
+        if (w > RELP_IDLE_WAIT_MS) { EXPECT_INT(w, want[k]); k++; }
+    }
+    EXPECT_INT(k, 6);
+    return 1;
+}
+
+static int test_relp_connected_logged_once_after_first_confirmed_batch(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    relp_log_req_t lr = RELP_LOG_NONE;
+    fk_step(&g_rs, &lr);
+    EXPECT_INT(lr, RELP_LOG_NONE);             // connect + open: not yet
+    fk_step(&g_rs, &lr);
+    EXPECT_INT(lr, RELP_LOG_NONE);             // confirmed, but the session is not stable yet
+    int conn = 0;
+    for (int i = 0; i < 80; i++) {             // idle steps (1 s each) past RELP_STABLE_MS
+        fk_step(&g_rs, &lr);
+        conn += lr == RELP_LOG_CONNECTED;
+    }
+    EXPECT_INT(conn, 1);                       // once, after the session proved stable
+    fk_log(&f, "I (2) b: two\n");
+    fk_step(&g_rs, &lr);
+    EXPECT_INT(lr, RELP_LOG_NONE);
+    return 1;
+}
+
+static int test_relp_lost_logged_once_per_outage(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    for (int i = 0; i < 70; i++) fk_step(&g_rs, NULL);   // connect, confirm, stay up > RELP_STABLE_MS
+    f.eof = true;
+    f.connect_fail_left = 3;
+    int lost = 0, conn = 0;
+    for (int i = 0; i < 120; i++) {
+        relp_log_req_t lr = RELP_LOG_NONE;
+        if (i == 10) fk_log(&f, "I (2) b: two\n");
+        fk_step(&g_rs, &lr);
+        lost += lr == RELP_LOG_LOST;
+        conn += lr == RELP_LOG_CONNECTED;
+    }
+    EXPECT_INT(lost, 1);
+    EXPECT_INT(conn, 1);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    return 1;
+}
+
+static int test_relp_after_overwrite_restarts_at_a_line_start(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.ring_size = 64;                          // tiny ring: the start gets overwritten
+    for (int i = 0; i < 10; i++) fk_log(&f, "I (1) line: xxxx\n");   // 17 B each; lines start at 0, 17, ..., 153
+    // oldest kept byte = 170 - 64 = 106, inside the line at 102..118: its tail must NOT go out as a line
+    relp_sess_init(&g_rs, &io, "H", "V");
+    for (int i = 0; i < 8 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    int markers = 0, lines = 0;
+    for (int i = 0; i < f.nmsgs; i++) {
+        if (strstr(f.msgs[i], "relp: 119 bytes of log were overwritten")) { markers++; continue; }
+        EXPECT_TRUE(strstr(f.msgs[i], " - - - I (1) line: xxxx") != NULL);   // only whole lines
+        lines++;
+    }
+    EXPECT_INT(markers, 1);                    // 106 overwritten + the 13-byte tail up to the next line
+    EXPECT_INT(lines, 3);                      // 119, 136, 153
+    return 1;
+}
+
+static int test_relp_after_overwrite_waits_for_the_line_end(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.ring_size = 64;
+    fk_log(&f, "I (1) a\n");                  // 8 B
+    fk_log(&f, "I (2) ");
+    for (int i = 0; i < 64; i++) fk_log(&f, "z");   // 78 B: oldest kept byte (14) is inside this unfinished line
+    relp_sess_init(&g_rs, &io, "H", "V");
+    for (int i = 0; i < 6; i++) fk_step(&g_rs, NULL);
+    for (int i = 0; i < f.nmsgs; i++) EXPECT_TRUE(strstr(f.msgs[i], "zzzz") == NULL);   // nothing of it yet
+    fk_log(&f, "\nI (3) next: ok\n");
+    for (int i = 0; i < 8 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    int lines = 0;
+    for (int i = 0; i < f.nmsgs; i++) {
+        EXPECT_TRUE(strstr(f.msgs[i], "zzzz") == NULL);   // the tail never goes out as a line
+        lines += strstr(f.msgs[i], " - - - I (3) next: ok") != NULL;
+    }
+    EXPECT_INT(lines, 1);
+    EXPECT_INT(relp_sess_stats(&g_rs).lost_bytes, 79);   // 14 overwritten + 65 B tail incl. its line end
+    return 1;
+}
+
+static int test_relp_after_overwrite_skips_a_long_line_without_end(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    for (int i = 0; i < 10000; i++) fk_log(&f, "y");   // 10000 B > 8192 ring: overwritten, no line end
+    fk_log(&f, "\nI (1) after: ok\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    for (int i = 0; i < 20 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    int lines = 0;
+    for (int i = 0; i < f.nmsgs; i++) {
+        EXPECT_TRUE(strstr(f.msgs[i], "yyyy") == NULL);   // no piece of the overwritten line
+        lines += strstr(f.msgs[i], " - - - I (1) after: ok") != NULL;
+    }
+    EXPECT_INT(lines, 1);
+    EXPECT_INT(relp_sess_stats(&g_rs).lost_bytes, 10001);   // the whole long line incl. its end
+    return 1;
+}
+
+static int test_relp_marker_cleared_only_when_confirmed(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.ring_size = 64;                          // tiny ring: the start gets overwritten
+    for (int i = 0; i < 10; i++) fk_log(&f, "I (1) line: xxxx\n");   // 17 B each, 170 B
+    f.drop_after = 1;                          // first session dies at its first frame (the marker)
+    relp_sess_init(&g_rs, &io, "H", "V");
+    for (int i = 0; i < 8 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    EXPECT_INT(g_rs.pending_lost, 0);
+    int markers = 0;
+    for (int i = 0; i < f.nmsgs; i++) markers += strstr(f.msgs[i], "were overwritten before they could be sent") != NULL;
+    EXPECT_INT(markers, 2);                    // sent again after the failed first batch
+    EXPECT_TRUE(strstr(f.msgs[0], "relp: 119 bytes of log were overwritten") != NULL);   // 170 - 64 + tail to the next line
+    EXPECT_TRUE(relp_sess_stats(&g_rs).lost_bytes > 0);
+    return 1;
+}
+
+static int test_relp_incomplete_line_goes_idle(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) still being wri");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(fk_step(&g_rs, NULL), RELP_IDLE_WAIT_MS);
+    EXPECT_INT(f.frames, 0);
+    EXPECT_INT(g_rs.acked_off, 0);
+    return 1;
+}
+
+static int test_relp_only_empty_lines_confirmed_without_send(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "\n\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, 2);
+    EXPECT_INT(f.frames, 0);
+    return 1;
+}
+
+static int test_relp_txnr_limit_reconnects(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    g_rs.txnr = RELP_TXNR_LIMIT - 1;
+    fk_log(&f, "I (1) a: one\nI (2) b: two\n");
+    const uint32_t w = fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(w, 0);                          // no backoff for this reconnect
+    for (int i = 0; i < 3 && g_rs.acked_off < f.total; i++) fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);
+    EXPECT_INT(f.last_open_txnr, 1);
+    return 1;
+}
+
+static int test_relp_drain_request_seen_while_waiting_for_receipts(void) {
+    // The request arrives while the session waits on a silent server: it must be seen within about
+    // a second, so the 10 s no-receipt rule ends the drain long before the 30 s receipt timeout.
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.mute = true;
+    const uint64_t t0 = f.now;
+    f.drain_at = t0 + 5000;
+    for (int i = 0; i < 50 && !relp_sess_drain_done(&g_rs); i++) fk_step(&g_rs, NULL);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_TRUE(f.now - t0 < 5000 + RELP_DRAIN_NO_RECEIPT_MS + 2000 + RELP_CLOSE_WAIT_MS);
+    return 1;
+}
+
+static int test_relp_server_dropping_after_first_batch_logs_nothing(void) {
+    // A server that confirms the first batch of each session and then drops it: no
+    // "connected"/"connection lost" pair per cycle (it would fill the ring), and the
+    // backoff keeps growing as for any session that never proved stable.
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.drop_at_send = 2;                        // 1st batch of each session confirmed, 2nd dropped
+    relp_sess_init(&g_rs, &io, "H", "V");
+    int logs = 0, k = 0;
+    uint32_t last_wait = 0;
+    for (int i = 0; i < 200; i++) {
+        fk_log(&f, "I (1) a: one line per step\n");
+        relp_log_req_t lr = RELP_LOG_NONE;
+        const uint32_t w = fk_step(&g_rs, &lr);
+        logs += lr != RELP_LOG_NONE;
+        if (w > RELP_IDLE_WAIT_MS) { last_wait = w; k++; }
+    }
+    EXPECT_INT(logs, 0);                       // no session ever proves stable: no log lines at all
+    EXPECT_TRUE(k >= 5);
+    EXPECT_INT(last_wait, RELP_BACKOFF_MAX_MS);
+    return 1;
+}
+
+static int test_relp_backlog_while_down_capped_at_ring(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    f.ring_size = 64;
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    f.eof = true; f.connect_fail_left = 100;
+    fk_step(&g_rs, NULL);
+    for (int i = 0; i < 20; i++) fk_log(&f, "I (2) b: away\n");   // 300 B into a 64 B ring
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(relp_sess_stats(&g_rs).backlog, 64);
+    return 1;
+}
+
+static int test_relp_backlog_stat_moves_while_down(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    f.eof = true;
+    f.connect_fail_left = 100;
+    fk_step(&g_rs, NULL);                      // goes down
+    fk_log(&f, "I (2) b: logged while the server is away\n");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(relp_sess_stats(&g_rs).backlog, f.total - g_rs.acked_off);
+    return 1;
+}
+
+static int test_relp_serverclose_after_last_receipt_keeps_batch(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\nI (2) b: two\n");
+    f.serverclose_after = 2;                   // the server answers both, then says goodbye
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, f.total);       // confirmed: not sent again
+    EXPECT_INT(relp_sess_stats(&g_rs).resent, 0);
+    EXPECT_INT(relp_sess_stats(&g_rs).srvclose, 1);   // and the goodbye is counted
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    return 1;
+}
+
+static int test_relp_64_frames_receipts_over_several_reads(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    for (int i = 0; i < 64; i++) fk_log(&f, "I (1) x: y\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(f.frames, 64);
+    EXPECT_INT(g_rs.acked_off, f.total);       // ~1 KB of receipts, more than one 512 B recv
+    return 1;
+}
+
+static int test_relp_cut_piece_without_frame_still_advances(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    static char cr[RELP_BATCH_RING_MAX + 1];
+    memset(cr, '\r', RELP_BATCH_RING_MAX);
+    cr[RELP_BATCH_RING_MAX] = 0;
+    fk_log(&f, cr);                            // no '\n', nothing printable
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.acked_off, RELP_BATCH_CUT);   // moves on instead of re-reading for ever
+    return 1;
+}
+
+static int test_relp_connected_reports_backlog_at_connect(void) {
+    // "connected, N KB to send" names the backlog the session found when it came up, not the
+    // (nearly always empty) backlog a minute later.
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    for (int i = 0; i < 40; i++) fk_log(&f, "I (1) x: about eighty bytes of log text to build a backlog of some kilobytes..\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    uint32_t kb = 999;
+    int conn = 0;
+    for (int i = 0; i < 90 && !conn; i++) {
+        relp_log_req_t lr = RELP_LOG_NONE;
+        uint32_t k = 0;
+        const uint32_t w = relp_sess_step(&g_rs, &lr, &k);
+        f.now += w;
+        if (lr == RELP_LOG_CONNECTED) { conn = 1; kb = k; }
+    }
+    EXPECT_INT(conn, 1);
+    EXPECT_INT(kb, f.total / 1024);            // ~3 KB were waiting when the session came up
+    return 1;
+}
+
+static int test_relp_idle_serverclose_split_across_reads_counted(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    fk_queue(&f, "0 servercl");                // first half of the goodbye
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_IDLE);      // half a frame is not an error yet
+    fk_queue(&f, "ose 0\n"); f.eof = true;
+    fk_step(&g_rs, NULL);
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    EXPECT_INT(relp_sess_stats(&g_rs).srvclose, 1);
+    return 1;
+}
+
+// Drain harness: run steps until the drain is done (or a cap); returns ms from entry.
+static uint64_t fk_drain_run(relp_sess_t *s, fk_t *f, int log_every_ms_until, int cap) {
+    f->drain_req = true;
+    const uint64_t entry = f->now;
+    uint64_t next_log = entry;
+    for (int i = 0; i < cap && !relp_sess_drain_done(s); i++) {
+        if (log_every_ms_until > 0 && f->now >= next_log && f->now - entry < (uint64_t)log_every_ms_until) {
+            fk_log(f, "I (9) busy: line\n");
+            next_log = f->now + 100;
+        }
+        fk_step(s, NULL);
+        if (f->now == entry) f->now += 1;     // never spin at one instant
+    }
+    return f->now - entry;
+}
+
+static int test_relp_drain_quiet_300ms(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    f.now += 600000;                           // last line long ago
+    const uint64_t d = fk_drain_run(&g_rs, &f, 0, 200);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_TRUE(d >= RELP_DRAIN_QUIET_MS);     // timers start at drain entry
+    EXPECT_TRUE(d < RELP_DRAIN_QUIET_MS + 1000 + RELP_CLOSE_WAIT_MS);
+    EXPECT_INT(f.close_cmds, 1);
+    return 1;
+}
+
+static int test_relp_drain_waits_for_late_line(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.drain_req = true;
+    const uint64_t entry = f.now;
+    bool logged = false;
+    uint64_t line_at = 0;
+    for (int i = 0; i < 200 && !relp_sess_drain_done(&g_rs); i++) {
+        if (!logged && f.now - entry >= 200) { fk_log(&f, "I (9) ota: OTA SUCCESS\n"); logged = true; line_at = f.now; }
+        fk_step(&g_rs, NULL);
+        if (f.now == entry) f.now += 1;
+    }
+    EXPECT_TRUE(logged);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_INT(g_rs.acked_off, f.total);       // the late line was delivered
+    EXPECT_TRUE(f.now - line_at >= RELP_DRAIN_QUIET_MS);
+    EXPECT_TRUE(f.now - line_at < RELP_DRAIN_QUIET_MS + 1000 + RELP_CLOSE_WAIT_MS);
+    return 1;
+}
+
+static int test_relp_drain_no_receipt_10s(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    f.mute = true;
+    const uint64_t d = fk_drain_run(&g_rs, &f, 0, 400);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_INT(f.close_txnr, f.last_syslog_txnr + 1);   // next free TXNR, not the batch's first
+    EXPECT_TRUE(d >= RELP_DRAIN_NO_RECEIPT_MS);
+    EXPECT_TRUE(d < RELP_DRAIN_NO_RECEIPT_MS + 2000 + RELP_CLOSE_WAIT_MS);
+    return 1;
+}
+
+static int test_relp_drain_max_60s(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    const uint64_t d = fk_drain_run(&g_rs, &f, 120000, 5000);  // a new line every 100 ms: never quiet
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_TRUE(d >= RELP_DRAIN_MAX_MS);
+    EXPECT_TRUE(d < RELP_DRAIN_MAX_MS + 2000 + RELP_CLOSE_WAIT_MS);
+    return 1;
+}
+
+static int test_relp_drain_interrupts_backoff_and_connects(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    f.connect_fail_left = 5;
+    relp_sess_init(&g_rs, &io, "H", "V");
+    for (int i = 0; i < 7; i++) fk_step(&g_rs, NULL);   // several failures: backoff now long
+    EXPECT_INT(g_rs.state, RELP_ST_DOWN);
+    f.connect_fail_left = 0;
+    fk_log(&f, "I (9) ota: OTA SUCCESS\n");
+    const uint64_t d = fk_drain_run(&g_rs, &f, 0, 200);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_INT(g_rs.acked_off, f.total);       // delivered, without waiting out the backoff
+    EXPECT_TRUE(d < 5000);
+    return 1;
+}
+
+static int test_relp_drain_no_session_connect_fails_done(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    f.connect_fail_left = 1000;
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL);
+    const int c0 = f.connects;
+    const uint64_t d = fk_drain_run(&g_rs, &f, 0, 50);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_INT(f.connects - c0, 1);            // exactly one immediate attempt
+    EXPECT_TRUE(d < 1000);
+    return 1;
+}
+
+static int test_relp_connection_drop_during_drain_delivers(void) {
+    // The server drops the session in the middle of a drain: the drain reconnects once and still
+    // delivers what is waiting (e.g. "OTA SUCCESS") before it ends.
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    fk_log(&f, "I (9) ota: OTA SUCCESS\n");
+    f.drop_after = 1;                          // the next frame kills the session (once)
+    fk_drain_run(&g_rs, &f, 0, 300);
+    EXPECT_TRUE(relp_sess_drain_done(&g_rs));
+    EXPECT_INT(g_rs.acked_off, f.total);
+    return 1;
+}
+
+static int test_relp_close_discards_until_eof(void) {
+    fk_t f; fk_init(&f); relp_io_t io = fk_io(&f);
+    fk_log(&f, "I (1) a: one\n");
+    relp_sess_init(&g_rs, &io, "H", "V");
+    fk_step(&g_rs, NULL); fk_step(&g_rs, NULL);
+    const int closes0 = f.closes;
+    fk_drain_run(&g_rs, &f, 0, 100);
+    EXPECT_INT(f.close_cmds, 1);
+    EXPECT_INT(f.closes - closes0, 1);         // socket closed once, after the server's EOF
+    return 1;
+}
+
 #define RUN(test_fn)                                                         \
     do {                                                                     \
         if (g_filter && !strstr(#test_fn, g_filter)) break;                  \
@@ -5463,6 +6802,9 @@ int main(int argc, char **argv) {
     RUN(test_form_lora_hp_kept_with_fem);
     RUN(test_form_lora_lna_kept_without_fem);
     RUN(test_form_lora_lna_follows_box_with_fem);
+    RUN(test_form_syslog_proto_default_udp);           // V2.8.42
+    RUN(test_form_syslog_proto_forced_udp_without_relp);
+    RUN(test_form_syslog_proto_kept_with_relp);
     // V2.8.26: secret fields
     RUN(test_form_secret_empty_keeps);
     RUN(test_form_secret_dash_clears);
@@ -5534,6 +6876,93 @@ int main(int argc, char **argv) {
     RUN(test_auth_lock_boot_keeps_cap_state);
     RUN(test_auth_lock_remaining_peek);
     RUN(test_auth_lock_fmt_duration);
+    printf("== syslog_frame (V2.8.42) ==\n");
+    RUN(test_syslog_frame_golden_info);
+    RUN(test_syslog_frame_golden_error);
+    RUN(test_syslog_frame_golden_warn);
+    RUN(test_syslog_frame_golden_debug_verbose);
+    RUN(test_syslog_frame_golden_prefix_boot);
+    RUN(test_syslog_frame_golden_nilvalue_ts);
+    RUN(test_syslog_frame_golden_strips_crlf);
+    RUN(test_syslog_frame_golden_empty_line_no_frame);
+    RUN(test_syslog_frame_golden_clamped);
+    printf("== applog_ring (V2.8.42) ==\n");
+    RUN(test_ring_read_not_wrapped);
+    RUN(test_ring_read_wrapped_copy_across_end);
+    RUN(test_ring_read_from_equals_total);
+    RUN(test_ring_read_overrun_skips_and_copies);
+    RUN(test_ring_read_overrun_with_writer);
+    RUN(test_ring_read_exact_ring_size);
+    printf("== relp_proto (V2.8.42) ==\n");
+    RUN(test_relp_frame_syslog);
+    RUN(test_relp_frame_close_no_data);
+    RUN(test_relp_frame_too_small_buf);
+    RUN(test_relp_reader_one_rsp);
+    RUN(test_relp_reader_two_in_one_read);
+    RUN(test_relp_reader_split_across_reads);
+    RUN(test_relp_reader_serverclose);
+    RUN(test_relp_reader_non200);
+    RUN(test_relp_reader_varying_text_after_200);
+    RUN(test_relp_reader_rsp_no_data);
+    RUN(test_relp_reader_over_max_reply);
+    RUN(test_relp_reader_garbage);
+    RUN(test_relp_reader_returns_open_data);
+    RUN(test_relp_open_reply_ok);
+    RUN(test_relp_open_reply_ok_missing_version);
+    RUN(test_relp_open_reply_ok_missing_syslog);
+    printf("== relp_batch (V2.8.42) ==\n");
+    RUN(test_batch_three_lines);
+    RUN(test_batch_partial_tail_left);
+    RUN(test_batch_cap_64_lines);
+    RUN(test_batch_cap_2048_bytes);
+    RUN(test_batch_ends_before_line_that_does_not_fit);
+    RUN(test_batch_64_short_lines_fit_out_max);
+    RUN(test_batch_cut_when_full_without_newline);
+    RUN(test_batch_incomplete_line_no_frames);
+    RUN(test_batch_empty_line_counts_bytes);
+    RUN(test_batch_only_empty_lines);
+    RUN(test_batch_marker_first);
+    RUN(test_batch_txnr_sequence);
+    printf("== relp_session (V2.8.42) ==\n");
+    RUN(test_relp_open_then_batch_confirmed);
+    RUN(test_relp_resend_from_acked_after_error);
+    RUN(test_relp_receipt_timeout_30s);
+    RUN(test_relp_receipt_in_socket_beats_timeout);
+    RUN(test_relp_open_reply_timeout_10s);
+    RUN(test_relp_serverclose_counts_and_reconnects);
+    RUN(test_relp_idle_poll_sees_serverclose);
+    RUN(test_relp_idle_poll_sees_eof);
+    RUN(test_relp_wrong_txnr_is_error);
+    RUN(test_relp_non200_is_error);
+    RUN(test_relp_short_write_is_error);
+    RUN(test_relp_backoff_doubles_to_30s);
+    RUN(test_relp_backoff_not_reset_without_confirmed_batch);
+    RUN(test_relp_connected_logged_once_after_first_confirmed_batch);
+    RUN(test_relp_lost_logged_once_per_outage);
+    RUN(test_relp_after_overwrite_restarts_at_a_line_start);
+    RUN(test_relp_after_overwrite_waits_for_the_line_end);
+    RUN(test_relp_after_overwrite_skips_a_long_line_without_end);
+    RUN(test_relp_marker_cleared_only_when_confirmed);
+    RUN(test_relp_incomplete_line_goes_idle);
+    RUN(test_relp_only_empty_lines_confirmed_without_send);
+    RUN(test_relp_txnr_limit_reconnects);
+    RUN(test_relp_drain_quiet_300ms);
+    RUN(test_relp_drain_waits_for_late_line);
+    RUN(test_relp_drain_no_receipt_10s);
+    RUN(test_relp_drain_max_60s);
+    RUN(test_relp_drain_interrupts_backoff_and_connects);
+    RUN(test_relp_drain_no_session_connect_fails_done);
+    RUN(test_relp_close_discards_until_eof);
+    RUN(test_relp_drain_request_seen_while_waiting_for_receipts);
+    RUN(test_relp_backlog_stat_moves_while_down);
+    RUN(test_relp_serverclose_after_last_receipt_keeps_batch);
+    RUN(test_relp_64_frames_receipts_over_several_reads);
+    RUN(test_relp_cut_piece_without_frame_still_advances);
+    RUN(test_relp_server_dropping_after_first_batch_logs_nothing);
+    RUN(test_relp_backlog_while_down_capped_at_ring);
+    RUN(test_relp_connected_reports_backlog_at_connect);
+    RUN(test_relp_connection_drop_during_drain_delivers);
+    RUN(test_relp_idle_serverclose_split_across_reads_counted);
 
     printf("\n");
     if (g_ran == 0) {

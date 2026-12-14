@@ -1896,6 +1896,14 @@
  */
 #define HAL_HAS_HTTPS   HAL_HAS_PSRAM
 
+/** @brief Syslog over RELP (TCP, every line confirmed) — syslog_relp.c (V2.8.42).
+ *
+ *  Tied to PSRAM: the sender resends from the log ring, which is 45 KB on the
+ *  Heltec V2 (little to gain), and one more TCP connection with its send
+ *  buffer does not fit that board's ~13 KB minimum free internal heap.
+ *  Without it the /config transport select is not shown and UDP is used. */
+#define HAL_HAS_SYSLOG_RELP   HAL_HAS_PSRAM
+
 /** @brief Extended MQTT state JSON + HA entities (system and per-target
  *         upload stats, cpm5/cpm15) — mqtt.c / mqtt_discovery.c.
  *

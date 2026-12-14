@@ -36,6 +36,10 @@
 #include "http_server.h"       // http_server_transport_str — TLS line in banner (V2.8.1)
 #include "tls_cert.h"          // tls_cert_boot_summary — TLS line in banner (V2.8.1)
 #include "ntp.h"               // ntp_time_valid — the clock-sane gate
+#include "syslog_frame.h"      // syslog_frame_format — RFC 5424 frame (V2.8.42)
+#if HAL_HAS_SYSLOG_RELP
+#include "syslog_relp.h"       // syslog_relp_notify / _running — RELP mode (V2.8.42)
+#endif
 #include "esp_ota_ops.h"       // esp_ota_get_running_partition — boot slot in banner
 #include "esp_flash.h"         // esp_flash_default_chip — flash line in banner (V2.8.6)
 #include "esp_flash_chips/spi_flash_chip_driver.h"   // spi_flash_chip_t::name
@@ -516,7 +520,13 @@ void syslog_stop(void) {
 }
 
 bool syslog_is_initialized(void) {
+    // V2.8.42: RELP counts as up once its sender task exists (not "connected"):
+    // the start gate, the one-time config dump and the stats line rely on it.
+#if HAL_HAS_SYSLOG_RELP
+    return s_sock >= 0 || syslog_relp_running();
+#else
     return s_sock >= 0;
+#endif
 }
 
 void syslog_get_stats(uint32_t *sent, uint32_t *dropped) {
@@ -563,19 +573,8 @@ static void emit_packet(const char *line, size_t len) {
 }
 
 static void emit_frame(const emit_ctx_t *c, const char *prefix, const char *line, size_t len) {
-    // Severity from the ESP_LOG level prefix. ESP_LOG output looks like:
-    //   "I (HH:MM:SS.mmm) tag: text\n"
-    // so the first char encodes the level. Default to info on anything else.
-    int severity;
-    switch (line[0]) {
-        case 'E': severity = 3; break;   // error
-        case 'W': severity = 4; break;   // warning
-        case 'D': severity = 7; break;   // debug
-        case 'V': severity = 7; break;   // verbose -> debug
-        default:  severity = 6; break;   // info
-    }
-    int priority = 16 * 8 + severity;    // facility = local0
-
+    // V2.8.42: severity, newline strip, layout and clamp live in syslog_frame_format()
+    // (shared with the RELP sender); this function keeps the time stamp, the send and the counters.
     // V2.5.27: RFC 5424 framing so a pre-NTP line can carry a NILVALUE ("-")
     // timestamp. RFC 3164 (the pre-V2.5.27 framing) has no nil-timestamp form,
     // so the pre-sync path emitted a well-formed but bogus "Jan  1 00:00:00" —
@@ -598,25 +597,8 @@ static void emit_frame(const emit_ctx_t *c, const char *prefix, const char *line
     // whichever task logged, some with small stacks); single-threaded by the
     // same applog mutex. Boot replay: the caller's buffer (emit_ctx_t).
     const char *ts = ntp_time_valid() ? ntp_localtime_str(c->ts, NTP_LOCALTIME_STR_LEN) : "-";
-
-    // Strip trailing newlines — rsyslog adds its own.
-    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-        len--;
-    }
-    if (len == 0) return;
-
-    // RFC 5424: <PRI>1 SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP
-    //           MSGID SP STRUCTURED-DATA SP MSG. APP-NAME "geiger"; PROCID,
-    //           MSGID and STRUCTURED-DATA are all NILVALUE ("-"). The prefix
-    //           ("boot " for replayed lines, "" live) goes in front of MSG.
-    int n = snprintf(c->buf, c->buf_size,
-                     "<%d>1 %s %s geiger - - - %s%.*s",
-                     priority, ts, s_hostname, prefix, (int)len, line);
+    const int n = syslog_frame_format(c->buf, c->buf_size, ts, s_hostname, prefix, line, len);
     if (n > 0) {
-        // V2.5.20 (review R10): clamp-and-send on truncation. Pre-V2.5.20 a
-        // frame longer than the buffer was silently DROPPED (the `n < sizeof`
-        // guard) — a truncated log line on the server beats a missing one.
-        if (n >= (int)c->buf_size) n = (int)c->buf_size - 1;
         // MSG_DONTWAIT: non-blocking. If lwIP's TX queue is full we'd
         // rather drop the packet than block applog (which holds its
         // mutex while calling us). UDP send is normally sub-ms.
@@ -647,6 +629,15 @@ void syslog_emit(const char *line, size_t len) {
     //
     // The s_in_emit guard stays: it stops an ESP_LOG fired from within sendto's
     // call chain (lwIP error path) from re-entering and recursing.
+    // V2.8.42: in RELP mode no I/O here — the line is already in the ring and
+    // the sender task reads it from there; only wake it (non-blocking, safe
+    // under the applog mutex).
+#if HAL_HAS_SYSLOG_RELP
+    if (syslog_relp_running()) {
+        syslog_relp_notify();
+        return;
+    }
+#endif
     if (s_sock < 0 || s_in_emit) return;
     if (!line || len == 0) return;
 

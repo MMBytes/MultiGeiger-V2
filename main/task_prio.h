@@ -6,6 +6,7 @@
  * late a job may run, not by how important it looks:
  *
  *   6  LoRaWAN worker  — receive windows must open within a few ms
+ *   3  RELP syslog sender (V2.8.42) — new log lines out promptly; mostly waits
  *   2  main task, SGP41, LED / NeoPixel flash, display rotation
  *                      — measurement and short periodic work
  *   1  web server (:443 and :80), MQTT client, upload worker
@@ -49,6 +50,17 @@
  *   pinned there is the upload worker, and radio_turn_rule.h already keeps
  *   the two apart; every other task can run on core 0. The upload worker
  *   gets no CPU at all during an exchange (see wait_for_lorawan_quiet()).
+ *   V2.8.42: the RELP syslog sender is pinned to core 1 as well and simply
+ *   waits during an exchange; measured on both LoRa nodes (2026-11-15..12-15,
+ *   docs/scripts/lorawan/lora_exchange_log_overlap.py): an SF7 exchange takes
+ *   6.1 s and only 3 % of them see any other log line, so core 0 (main task,
+ *   sensors, I2C) never has to share its CPU with the sender. Its applog reads,
+ *   its header time stamp (localtime_r takes the C library lock every ESP_LOG
+ *   time stamp needs) and its own two log lines run at TASK_PRIO_LORAWAN + 1,
+ *   so an exchange starting meanwhile cannot leave either lock held by a
+ *   preempted sender (every logging task would block for the whole exchange).
+ *   Its socket calls (lwIP and file-descriptor locks) stay at +3: a sender
+ *   frozen there holds up only other socket users, never logging.
  * - The main task can only run on core 0, so raising it never takes CPU
  *   away from core 1.
  */
@@ -88,3 +100,8 @@
 
 /** @brief Upload worker (transmission.c; core 1, unpinned on the C5). */
 #define TASK_PRIO_TX        (tskIDLE_PRIORITY + 1)
+
+/** @brief RELP syslog sender (syslog_relp.c, V2.8.42; core 1, unpinned on the C5).
+ *  Above main so new log lines go out promptly; it mostly waits for receipts,
+ *  so it takes little CPU even when catching up after an outage. */
+#define TASK_PRIO_SYSLOG_RELP  (tskIDLE_PRIORITY + 3)

@@ -24,6 +24,9 @@
 #include "util.h"               // V2.5.20: url_encode_query_value (Radmon creds)
 #include "esp_timer.h"          // V2.8.15: bounded LoRaWAN wait; V2.8.35: OSM time budget
 #include "hal.h"                // HAL_HAS_LORAWAN
+#if HAL_HAS_SYSLOG_RELP
+#include "syslog_relp.h"        // V2.8.42: syslog_relp_get_stats (RELP stats line)
+#endif
 // V2.8.35: only where wait_for_lorawan_quiet() uses them; on boards without
 // the radio they were included but unused.
 #if HAL_HAS_LORAWAN
@@ -1603,6 +1606,19 @@ static void tx_run(const tx_context_t *c) {
     // for the evidence. Logged from the TX worker (NOT the emit path), so it
     // lands on /log even when syslog itself is dropping → self-evident.
     // drops>0 ⇒ device-side loss confirmed.
+#if HAL_HAS_SYSLOG_RELP
+    if (syslog_relp_running()) {
+        // V2.8.42: RELP mode — confirmed batches, what is still to send, outages.
+        static const char *const k_state[] = { "down", "idle", "sending" };
+        const relp_stats_t r = syslog_relp_get_stats();
+        ESP_LOGI(TAG, "syslog relp: state=%s backlog=%lu batches=%lu resent=%lu reconnects=%lu "
+                      "srvclose=%lu lost=%lu cut=%lu last_err=%s",
+                 r.state < 3 ? k_state[r.state] : "?", (unsigned long)r.backlog,
+                 (unsigned long)r.batches, (unsigned long)r.resent, (unsigned long)r.reconnects,
+                 (unsigned long)r.srvclose, (unsigned long)r.lost_bytes, (unsigned long)r.cut,
+                 (r.last_err && r.last_err[0]) ? r.last_err : "-");
+    } else
+#endif
     if (syslog_is_initialized()) {
         uint32_t slog_tx = 0, slog_drops = 0;
         syslog_get_stats(&slog_tx, &slog_drops);

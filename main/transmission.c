@@ -1033,8 +1033,12 @@ static int send_thingspeak_pm(const tx_context_t *c) {
 // --- Combined Luftdaten body (used by openSenseMap + aqi.eco) ---------------
 // Both targets accept a Luftdaten-style sensordatavalues array. openSenseMap
 // gets the full sensor bundle (Si22G_* radiation, BME280_* T/H/P, SPS30_* PM,
-// DNMS_noise_*, pulse stats, signal) because per-box channel mappings can
-// route each field where the user wants. aqi.eco has a fixed hardcoded
+// DNMS_noise_*, pulse stats, signal), but its luftdaten decoder only knows a
+// fixed table of value_type names: it silently drops the whole radiation
+// block (Si22G_*, samples, min_micro, max_micro), SPS30_TS and
+// DNMS_noise_LA_min/_max, and no box channel setting can bring them back
+// (DNMS_noise_LAeq does arrive). Radiation on openSenseMap needs the native
+// upload format instead. aqi.eco has a fixed hardcoded
 // VALUE_MAPPING in updater.php that only knows specific value_type aliases,
 // so for aqi.eco we trim out everything it doesn't map (radiation, pulse
 // stats, SPS30_TS, DNMS min/max) and add NAMF-style alias duplicates for
@@ -1074,8 +1078,8 @@ static void build_luftdaten_body(const tx_context_t *c, char *buf, size_t cap,
     #define COMMA() do { if (!first) n = buf_append(buf, cap, n, ",\n"); first = false; } while (0)
 
     // Radiation block — Si22G_* are not in aqi.eco's VALUE_MAPPING (no
-    // radiation column), so skip the entire block for aqi.eco. openSenseMap
-    // can route Si22G data to a configured per-box channel.
+    // radiation column), so skip the entire block for aqi.eco. openSenseMap's
+    // luftdaten decoder drops it as well (see the header comment above).
     if (c->tube_enabled && !prefix_aqi_id) {
         float msi = (c->cpm / 60.0f) * tube_cps_to_usvph(c->tube_type) / 1000.0f;
         COMMA();
@@ -1135,7 +1139,7 @@ static void build_luftdaten_body(const tx_context_t *c, char *buf, size_t cap,
             c->pm.pm1_0, c->pm.pm2_5, c->pm.pm4_0, c->pm.pm10,
             c->pm.nc0_5, c->pm.nc1_0, c->pm.nc2_5, c->pm.nc4_0, c->pm.nc10);
         // SPS30_TS (typical particle size) — not in aqi.eco's VALUE_MAPPING.
-        // Kept for openSenseMap which can route it to a per-box channel.
+        // Still sent to openSenseMap, whose luftdaten decoder drops it too.
         if (!prefix_aqi_id) {
             n = buf_append(buf, cap, n,
                 ",\n"
@@ -1146,7 +1150,8 @@ static void build_luftdaten_body(const tx_context_t *c, char *buf, size_t cap,
     if (c->noise_valid) {
         // DNMS_noise_LAeq is the only noise alias in aqi.eco's VALUE_MAPPING
         // (canonical column = noise_level). LA_min/LA_max have no
-        // destination columns there — kept for openSenseMap only.
+        // destination columns there. openSenseMap still gets them, but its
+        // decoder drops them too (see the header above).
         COMMA();
         n = buf_append(buf, cap, n,
             "  {\"value_type\": \"DNMS_noise_LAeq\", \"value\": \"%.2f\"}",
@@ -1578,6 +1583,44 @@ static void tx_heap_guard(uint32_t floor_kb, uint32_t confirm_cycles) {
     main_request_restart();
 }
 
+/** @brief Log one line of syslog sender statistics per TX cycle (RELP or UDP).
+ *
+ *  V2.5.29: surface device-side syslog UDP drops. V2.6.28: a sendto failure
+ *  is usually a down link, not pbuf exhaustion under burst — see syslog.c
+ *  for the evidence. Logged from the TX worker (NOT the emit path), so it
+ *  lands on /log even when syslog itself is dropping → self-evident.
+ *  drops>0 ⇒ device-side loss confirmed.
+ *
+ *  V2.8.43: own function with an early return for RELP. Until V2.8.42 this was
+ *  an `} else` / `#endif` / `if` chain inside tx_run(): on RELP boards the UDP
+ *  `if` was an unbraced else-body on its own line, so the next statement in
+ *  tx_run() looked as if it belonged to that else (clang-tidy
+ *  readability-misleading-indentation), and a line added after the `#endif`
+ *  would have become the else-body on RELP boards only.
+ */
+static void log_syslog_stats(void) {
+#if HAL_HAS_SYSLOG_RELP
+    if (syslog_relp_running()) {
+        // V2.8.42: RELP mode — confirmed batches, what is still to send, outages.
+        static const char *const k_state[] = { "down", "idle", "sending" };
+        const relp_stats_t r = syslog_relp_get_stats();
+        ESP_LOGI(TAG, "syslog relp: state=%s backlog=%lu batches=%lu resent=%lu reconnects=%lu "
+                      "srvclose=%lu lost=%lu cut=%lu last_err=%s",
+                 r.state < 3 ? k_state[r.state] : "?", (unsigned long)r.backlog,
+                 (unsigned long)r.batches, (unsigned long)r.resent, (unsigned long)r.reconnects,
+                 (unsigned long)r.srvclose, (unsigned long)r.lost_bytes, (unsigned long)r.cut,
+                 (r.last_err && r.last_err[0]) ? r.last_err : "-");
+        return;   // RELP replaces the UDP sender, so there are no UDP counters to show
+    }
+#endif
+    if (syslog_is_initialized()) {
+        uint32_t slog_tx = 0, slog_drops = 0;
+        syslog_get_stats(&slog_tx, &slog_drops);
+        ESP_LOGI(TAG, "syslog udp: tx=%lu drops=%lu (since boot)",
+                 (unsigned long)slog_tx, (unsigned long)slog_drops);
+    }
+}
+
 static void tx_run(const tx_context_t *c) {
     // Per-target consecutive-fail streaks, indexed by tx_target_id_t — internal
     // only. The "skip remaining" counters live in s_stats[i].breaker_open_cycles
@@ -1601,30 +1644,8 @@ static void tx_run(const tx_context_t *c) {
     // is "diag", not "tx" — it's genuinely shared code now, same as the
     // standalone path.
     diag_log_heap_standalone();
-    // V2.5.29: surface device-side syslog UDP drops. V2.6.28: a sendto failure
-    // is usually a down link, not pbuf exhaustion under burst — see syslog.c
-    // for the evidence. Logged from the TX worker (NOT the emit path), so it
-    // lands on /log even when syslog itself is dropping → self-evident.
-    // drops>0 ⇒ device-side loss confirmed.
-#if HAL_HAS_SYSLOG_RELP
-    if (syslog_relp_running()) {
-        // V2.8.42: RELP mode — confirmed batches, what is still to send, outages.
-        static const char *const k_state[] = { "down", "idle", "sending" };
-        const relp_stats_t r = syslog_relp_get_stats();
-        ESP_LOGI(TAG, "syslog relp: state=%s backlog=%lu batches=%lu resent=%lu reconnects=%lu "
-                      "srvclose=%lu lost=%lu cut=%lu last_err=%s",
-                 r.state < 3 ? k_state[r.state] : "?", (unsigned long)r.backlog,
-                 (unsigned long)r.batches, (unsigned long)r.resent, (unsigned long)r.reconnects,
-                 (unsigned long)r.srvclose, (unsigned long)r.lost_bytes, (unsigned long)r.cut,
-                 (r.last_err && r.last_err[0]) ? r.last_err : "-");
-    } else
-#endif
-    if (syslog_is_initialized()) {
-        uint32_t slog_tx = 0, slog_drops = 0;
-        syslog_get_stats(&slog_tx, &slog_drops);
-        ESP_LOGI(TAG, "syslog udp: tx=%lu drops=%lu (since boot)",
-                 (unsigned long)slog_tx, (unsigned long)slog_drops);
-    }
+    // Syslog sender statistics (RELP or UDP), one line per cycle — see the helper.
+    log_syslog_stats();
 
     // V2.6.6: log battery status every TX cycle, FeatherS3-D only, gated on
     // fuel_gauge_present() — chip detected AND the user has ticked the

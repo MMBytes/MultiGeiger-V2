@@ -778,8 +778,8 @@ static void format_system(char *out, size_t sz, unsigned long uptime_s, time_t n
 
     // V2.4.18: core dump line. Three render modes:
     //   - no dump:  "none"
-    //   - dump:     "yes &middot; <SZ> bytes &middot; task=<NAME> PC=0x...
-    //                <reason> [download] [erase]"
+    //   - dump:     "yes &middot; crashed: <time> &middot; <SZ> bytes &middot;
+    //                task=<NAME> PC=0x... <reason> [download] [erase]"
     // The download link is always shown when a dump exists; the erase
     // button submits via a tiny form to /coredump_erase (CSRF-checked
     // POST) and reloads.
@@ -791,7 +791,9 @@ static void format_system(char *out, size_t sz, unsigned long uptime_s, time_t n
     // URI handlers serially via select), so format_system is never
     // re-entered. Both branches of the if/else below always populate
     // cd_line before it's read, so no per-call zero-init needed.
-    static char cd_summary[320];
+    // 384 B (was 320) since the crash time joined the summary; with the ~241 B
+    // of markup below it still fits cd_line.
+    static char cd_summary[384];
     coredump_get_summary_html(cd_summary, sizeof(cd_summary));
     static char cd_line[640];
     if (coredump_have_dump()) {

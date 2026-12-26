@@ -54,19 +54,39 @@ extern "C" {
  */
 void coredump_init(void);
 
+/** @brief Load the saved crash time, or arrange for it to be recorded.
+ *
+ *  Call once at boot, after coredump_init(), nvs_flash_init() and
+ *  ntp_set_timezone(). Without a dump it does nothing. The first boot that
+ *  sees a dump saves its time as "unknown" in NVS; only if that same boot
+ *  directly follows the crash does coredump_poll() replace this with the real
+ *  time after the first NTP sync. On later boots the saved record is final.
+ */
+void coredump_time_init(void);
+
+/** @brief Record the crash time once NTP has synced. Main task only.
+ *
+ *  Cheap to call on every main-loop pass: returns at once unless
+ *  coredump_time_init() found a new dump whose time is still missing.
+ */
+void coredump_poll(void);
+
 /** @brief True if a valid core dump is currently stored in flash. */
 bool coredump_have_dump(void);
 
 /** @brief Render a one-line HTML summary into `out`.
  *
  *  Format when dump is present:
- *    "yes &middot; <SZ> bytes &middot; task=<NAME> PC=0x<HEX> &middot; <REASON>"
+ *    "yes &middot; crashed: <YYYY-MM-DD HH:MM> &middot; <SZ> bytes
+ *     &middot; task=<NAME> PC=0x<HEX> &middot; <REASON>"
+ *  The time is local, or "time unknown" when no NTP sync followed the crash
+ *  (or the dump was written by a firmware that didn't record it).
  *  When absent:
  *    "none"
  *
- *  Always writes a NUL-terminated string. Caller passes a buffer of
- *  ~256 bytes — the panic-reason string is the longest variable part
- *  and IDF caps it at ~200 bytes.
+ *  Always writes a NUL-terminated string. 384 bytes hold the longest line —
+ *  the panic-reason string is the longest variable part and IDF caps it at
+ *  ~200 bytes.
  */
 void coredump_get_summary_html(char *out, size_t sz);
 

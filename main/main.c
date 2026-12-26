@@ -1591,6 +1591,10 @@ void app_main(void) {
     // once GOT_IP fires.
     ntp_set_timezone(g_cfg.tz_posix);
 
+    // Crash time of a stored dump: needs NVS and the timezone, both ready only
+    // now, so it can't be part of the early coredump_init() above.
+    coredump_time_init();
+
     // Chip ID is always derived from the factory MAC — never user-edited,
     // never stored in NVS. Format: "esp32-<decimal>" where <decimal> is the
     // last 3 MAC bytes packed as (byte5 = LSB, byte3 = MSB).
@@ -2145,6 +2149,7 @@ void app_main(void) {
         }
 
         ntp_poll();
+        coredump_poll();   // records the crash time after the first NTP sync
         gnss_poll();   // V2.5.8: drain GNSS I²C + GPS-primary clock discipline (no-op if absent)
 
 #if HAL_HAS_HTTPS

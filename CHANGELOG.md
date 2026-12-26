@@ -9,6 +9,28 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.43 — The status page shows when a stored crash happened
+
+For all boards. No change in how the nodes measure or upload their data.
+
+1. **The "Core dump" line on the status page now shows the date and time of
+   the crash**, for example `yes · crashed: 2026-12-26 11:52 · 22400 bytes ·
+   task=…`. Before, nothing told whether a stored core dump was from today or
+   from months ago. The time is in the node's own time zone. It is the time of
+   the restart that followed the crash, normally a few seconds later, and is
+   also written to the log (`crash time: …`). It is kept over restarts and
+   firmware updates until the core dump is erased or replaced by a newer one.
+2. **When the page says `crashed: time unknown`.** After a crash the node first
+   has to get the time from the internet (NTP), which took about two minutes on
+   the test node. The time stays unknown if the node restarts again before
+   that, and for core dumps that were already stored before this update.
+3. **Internal:** the syslog statistics line moved into its own function, with
+   the same log output. Comments on the openSenseMap upload now say which
+   values openSenseMap drops in the format used here: radiation, the typical
+   particle size and the minimum and maximum noise level.
+
+---
+
 ## V2.8.42 — Syslog can now be sent over RELP (TCP): log lines from a WiFi or server outage are sent afterwards
 
 For all boards with PSRAM (not the Heltec WiFi LoRa 32 V2). Only matters on

@@ -155,6 +155,7 @@ Two-tier in-RAM ring: 60 one-minute samples + 24 one-hour samples (~250 bytes, a
 V2.3.33 web security audit + V2.4.x follow-ups (see CHANGELOG):
 
 - **Basic auth** on `/config`, `/update`, `/reboot`, `/coredump.elf` (user `admin`, password = configured AP password).
+- **Setup access point security** (V2.8.44, PSRAM boards): `/config` → **Access point security** offers WPA2, WPA2/WPA3 (default) or WPA3 only; applies after "Save and restart". With WPA3 only, a device without WPA3 cannot join the access point. If the node also loses your WiFi, you then need a device with WPA3, or you must erase and flash the node again over USB. The Heltec WiFi LoRa 32 V2 always uses WPA2.
 - **Constant-time password comparison** to defeat timing oracles.
 - **CSRF protection**: POSTs to `/config` / `/update` / `/reboot` require an `Origin` header matching the device's URL — protects against drive-by browser POSTs. **Note for curl users**: add `-H "Origin: http://device:port"` or you'll get a 403.
 - **OTA size clamp**: rejects an image larger than the target OTA slot before writing (2 MB on 8 MB-flash boards, 1.875 MB on 4 MB-flash boards).
@@ -192,7 +193,7 @@ The merged image bundles the bootloader, partition table, OTA slot pointer, and 
 
 ### First boot
 
-The device comes up as a WPA2-protected WiFi access point named after its chip ID (`esp32-<number>`, e.g. `esp32-1234567`). The AP password is the configured AP password — `ESP32Geiger` on a fresh device. Join it, browse to `http://192.168.4.1/config`, and set WiFi credentials, the AP/admin password and your back-end choices. The AP stays up for about two minutes after boot; after that window, or a manual reboot, the device joins your network in STA mode.
+The device comes up as a password-protected WiFi access point (WPA2/WPA3 on boards with PSRAM, WPA2 on the Heltec WiFi LoRa 32 V2) named after its chip ID (`esp32-<number>`, e.g. `esp32-1234567`). The AP password is the configured AP password — `ESP32Geiger` on a fresh device. Join it, browse to `http://192.168.4.1/config`, and set WiFi credentials, the AP/admin password and your back-end choices. The AP stays up for about two minutes after boot; after that window, or a manual reboot, the device joins your network in STA mode.
 
 Default credentials (change these on first login — the same password protects the web UI and the setup AP; a new password needs at least 8 characters, and the settings page shows a red warning until the default is changed):
 

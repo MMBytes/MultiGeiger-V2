@@ -139,8 +139,12 @@ void config_log_summary(const config_t *cfg) {
     LOG_PACED("config loaded (ssid=%s host=%s ap=%s tx=%lums)",
              cfg->wifi_ssid, cfg->wifi_hostname, cfg->ap_name,
              (unsigned long)cfg->tx_interval_ms);
-    LOG_PACED("  wifi:             ssid=%s pw=%s host=%s ap_name=%s",
-             cfg->wifi_ssid, MASK(cfg->wifi_password), cfg->wifi_hostname, cfg->ap_name);
+    // What this board really runs, not just what is stored: ap_auth here, the
+    // syslog transport further down.
+    const config_form_caps_t caps = config_form_caps_from_hal();
+    LOG_PACED("  wifi:             ssid=%s pw=%s host=%s ap_name=%s ap_auth=%s",
+             cfg->wifi_ssid, MASK(cfg->wifi_password), cfg->wifi_hostname, cfg->ap_name,
+             ap_auth_name(ap_auth_effective(cfg, &caps)));
     // V2.8.0: https_enable rides on this line rather than gaining one of its
     // own — every extra LOG_PACED line costs another paced syslog send.
     LOG_PACED("  wifi:             11bg_only=%d ht20_only=%d ps_disabled=%d ext_antenna=%d https=%d",
@@ -311,7 +315,6 @@ void config_log_summary(const config_t *cfg) {
              cfg->mqtt_tls_ca[0] ? "<set>" : "<empty>");
     // V2.8.42: proto = the transport this build runs (a stored RELP is UDP on
     // boards without it, see syslog_effective_proto()).
-    const config_form_caps_t caps = config_form_caps_from_hal();
     LOG_PACED("  syslog:           enabled=%d host=%s port=%lu proto=%s",
              cfg->syslog_enable,
              cfg->syslog_host[0] ? cfg->syslog_host : "<empty>",

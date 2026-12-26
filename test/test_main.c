@@ -3535,6 +3535,87 @@ static int test_form_syslog_proto_kept_with_relp(void) {
     return 1;
 }
 
+// V2.8.44: security mode of the setup AP (0 WPA2, 1 WPA2/WPA3, 2 WPA3 only). Boards without
+// PSRAM always run WPA2; a password too short for WPA leaves the AP open on every board.
+
+/** @brief Mode a node runs with this stored value, board capability and AP password. */
+static ap_auth_t ap_mode_for(uint8_t stored, bool wpa3, const char *pw) {
+    config_form_caps_t caps = form_caps_none();
+    caps.has_ap_wpa3 = wpa3;
+    form_reset();
+    g_form_prev.ap_auth = stored;
+    safe_strcpy(g_form_prev.ap_password, pw, sizeof g_form_prev.ap_password);
+    return ap_auth_effective(&g_form_prev, &caps);
+}
+
+static int test_form_ap_auth_default_mixed(void) {
+    form_reset();
+    EXPECT_INT(g_form_prev.ap_auth, AP_AUTH_WPA2_WPA3);
+    return 1;
+}
+
+static int test_form_ap_auth_values_kept(void) {
+    config_form_caps_t caps = form_caps_none();
+    caps.has_ap_wpa3 = true;
+    form_reset();
+    form_apply("ap_auth=2", &caps);
+    EXPECT_INT(g_form_next.ap_auth, AP_AUTH_WPA3);
+    form_apply("ap_auth=0", &caps);
+    EXPECT_INT(g_form_next.ap_auth, AP_AUTH_WPA2);
+    EXPECT_STREQ(g_form_res.rejected, "");
+    return 1;
+}
+
+static int test_form_ap_auth_bad_rejected(void) {
+    config_form_caps_t caps = form_caps_none();
+    caps.has_ap_wpa3 = true;
+    form_reset();
+    form_apply("ap_auth=3", &caps);
+    EXPECT_INT(g_form_next.ap_auth, AP_AUTH_WPA2_WPA3);
+    EXPECT_TRUE(form_rejected_has("ap_auth"));
+    return 1;
+}
+
+static int test_form_ap_auth_kept_without_psram(void) {
+    config_form_caps_t caps = form_caps_none();
+    form_reset();
+    g_form_prev.ap_auth = 0;   // not the default, so "keep" and "force the default" differ
+    g_form_next.ap_auth = 0;
+    form_apply("ap_auth=2", &caps);
+    EXPECT_INT(g_form_next.ap_auth, 0);
+    return 1;
+}
+
+static int test_ap_auth_no_psram_stays_wpa2(void) {
+    for (uint8_t v = 0; v <= 2; v++) EXPECT_INT(ap_mode_for(v, false, "12345678"), AP_AUTH_WPA2);
+    EXPECT_INT(ap_mode_for(1, false, "1234567"), AP_AUTH_OPEN);
+    return 1;
+}
+
+static int test_ap_auth_modes(void) {
+    EXPECT_INT(ap_mode_for(0, true, "12345678"), AP_AUTH_WPA2);
+    EXPECT_INT(ap_mode_for(1, true, "12345678"), AP_AUTH_WPA2_WPA3);
+    EXPECT_INT(ap_mode_for(2, true, "12345678"), AP_AUTH_WPA3);
+    EXPECT_STREQ(ap_auth_name(AP_AUTH_WPA2), "WPA2");
+    EXPECT_STREQ(ap_auth_name(AP_AUTH_WPA2_WPA3), "WPA2/WPA3");
+    EXPECT_STREQ(ap_auth_name(AP_AUTH_WPA3), "WPA3 only");
+    EXPECT_STREQ(ap_auth_name(AP_AUTH_OPEN), "open");
+    return 1;
+}
+
+static int test_ap_auth_short_password_open(void) {
+    for (uint8_t v = 0; v <= 2; v++) EXPECT_INT(ap_mode_for(v, true, "1234567"), AP_AUTH_OPEN);
+    return 1;
+}
+
+static int test_ap_auth_bad_value_runs_default(void) {
+    // config_load() does no range check, so a corrupt NVS value reaches this rule.
+    // 255 is AP_AUTH_OPEN: one bad byte must never open the AP.
+    EXPECT_INT(ap_mode_for(3, true, "12345678"), AP_AUTH_WPA2_WPA3);
+    EXPECT_INT(ap_mode_for(255, true, "12345678"), AP_AUTH_WPA2_WPA3);
+    return 1;
+}
+
 static int test_form_revc_out_of_range_rejected(void) {
     // Only 2 and 3 exist; anything else keeps the saved value and is reported.
     static const char *const bad[] = { "revc_carrier=0", "revc_carrier=1",
@@ -6805,6 +6886,14 @@ int main(int argc, char **argv) {
     RUN(test_form_syslog_proto_default_udp);           // V2.8.42
     RUN(test_form_syslog_proto_forced_udp_without_relp);
     RUN(test_form_syslog_proto_kept_with_relp);
+    RUN(test_form_ap_auth_default_mixed);              // V2.8.44
+    RUN(test_form_ap_auth_values_kept);
+    RUN(test_form_ap_auth_bad_rejected);
+    RUN(test_form_ap_auth_kept_without_psram);
+    RUN(test_ap_auth_no_psram_stays_wpa2);
+    RUN(test_ap_auth_modes);
+    RUN(test_ap_auth_short_password_open);
+    RUN(test_ap_auth_bad_value_runs_default);
     // V2.8.26: secret fields
     RUN(test_form_secret_empty_keeps);
     RUN(test_form_secret_dash_clears);

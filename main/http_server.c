@@ -1989,7 +1989,7 @@ static esp_err_t config_get(httpd_req_t *req) {
         : "";
 
     // V2.8.29: red banner while the admin password is the published default
-    // or too short for a WPA2 setup AP. Only a warning — nothing is refused.
+    // or too short for a protected setup AP. Only a warning — nothing is refused.
     const admin_pw_warning_t pw_warn = config_form_admin_pw_warning(s_cfg->ap_password);
     const char *pw_banner =
         pw_warn == ADMIN_PW_DEFAULT
@@ -2044,6 +2044,18 @@ static esp_err_t config_get(httpd_req_t *req) {
                      // V2.5.30: moved here (below AP SSID) from the old "Other" section.
                      "<label>Web admin and access point password"
                      "<input type=\"password\" name=\"ap_pw\" value=\"\" placeholder=\"%s\" autocomplete=\"new-password\" minlength=\"8\" maxlength=\"32\"></label>"
+#if HAL_HAS_AP_WPA3
+                     // V2.8.44: security mode of the setup AP (ap_auth_t).
+                     "<label>Access point security <span class=\"r\">*</span>"
+                     "<select name=\"ap_auth\">"
+                     "<option value=\"0\"%s>WPA2 (if a device cannot join with WPA2/WPA3)</option>"
+                     "<option value=\"1\"%s>WPA2/WPA3 (recommended)</option>"
+                     "<option value=\"2\"%s>WPA3 only</option>"
+                     "</select></label>"
+                     "<p style=\"font-size:0.85em;color:#666;line-height:1.4\">WPA3 only: a device without WPA3 "
+                     "cannot join the setup access point. If the node also loses your WiFi, you then need a "
+                     "device with WPA3, or you must erase and flash the node again over USB.</p>"
+#endif
                      "<div class=\"chk\"><label><input type=\"checkbox\" name=\"wifi_11bg\" "
                      "id=\"wifi_11bg\" onchange=\"syncHt20()\" %s> Limit to 802.11b/g <span class=\"r\">*</span>"
                      "%s</label></div>"
@@ -2580,6 +2592,13 @@ static esp_err_t config_get(httpd_req_t *req) {
                      "</body></html>",
                      pw_banner,   // V2.8.29: before <h1>, the first %s of the format
                      e->ssid, secret_placeholder(s_cfg->wifi_password), e->host, e->apn, secret_placeholder(s_cfg->ap_password),   // V2.5.30: ap_pw moved to Network
+#if HAL_HAS_AP_WPA3
+                     s_cfg->ap_auth == AP_AUTH_WPA2 ? " selected" : "",
+                     // Also for a corrupt stored value: the mode it really runs. With no
+                     // option selected the browser would show and save the first one, WPA2.
+                     s_cfg->ap_auth != AP_AUTH_WPA2 && s_cfg->ap_auth != AP_AUTH_WPA3 ? " selected" : "",
+                     s_cfg->ap_auth == AP_AUTH_WPA3 ? " selected" : "",
+#endif
                      s_cfg->wifi_11bg_only ? "checked" : "",
     // V2.6.17: on dual-band chips (ESP32-C5 today) this checkbox only
     // restricts the 2.4GHz protocol set — 5GHz has no 802.11b/g to limit

@@ -57,6 +57,16 @@ X_STR (wifi_password,      CFG_WIFI_PSK_MAX  + 1,  "wifi_pw",    "")
 X_STR (wifi_hostname,      CFG_HOSTNAME_MAX  + 1,  "wifi_host",  "")
 X_STR (ap_name,            CFG_AP_NAME_MAX   + 1,  "ap_name",    "")
 
+// V2.8.44: security mode of the node's own setup AP, read once at boot
+// (reboot-required). Values = ap_auth_t in config_form.h, frozen in NVS:
+//   0 = WPA2
+//   1 = WPA2/WPA3 (default): WPA3 for every client that can, and an old phone
+//       still gets in — the setup AP is the only way into a new node
+//   2 = WPA3 only
+// A node updated from an older version has no stored value and takes the
+// default. Boards without PSRAM (HAL_HAS_AP_WPA3 0) ignore this and run WPA2.
+X_U8  (ap_auth,                "ap_auth",    1,        0,       2)
+
 X_BOOL(wifi_11bg_only,         "wifi_11bg",  false)
 X_BOOL(wifi_ht20_only,         "wifi_ht20",  false)
 X_BOOL(wifi_ps_disabled,       "wifi_ps_dis", false)

@@ -32,6 +32,7 @@ typedef struct {
     bool has_carrier_rev_switch;  ///< HAL_HAS_CARRIER_REV_SWITCH: revc_carrier may be 3
     bool has_lora_fem;            ///< HAL_HAS_LORA_FEM: Heltec GC1109 front end (high-power mode)
     bool has_syslog_relp;         ///< HAL_HAS_SYSLOG_RELP: syslog over RELP can be chosen (V2.8.42)
+    bool has_ap_wpa3;             ///< HAL_HAS_AP_WPA3: security mode of the setup AP can be chosen (V2.8.44)
     uint8_t carrier_rev_fixed;    ///< HAL_REVC_CARRIER_FIXED, 0 = none: carrier stored on non-switch boards
 } config_form_caps_t;
 
@@ -89,6 +90,26 @@ void config_form_unknown_text(const config_form_result_t *res, char *out, size_t
  *         copied from another board can never start a sender this build lacks. */
 uint8_t syslog_effective_proto(const config_t *cfg, const config_form_caps_t *caps);
 
+/** @brief Security mode of the setup AP (V2.8.44). 0..2 are the stored `ap_auth`
+ *         values: fixed once released, append only. */
+typedef enum {
+    AP_AUTH_WPA2      = 0,
+    AP_AUTH_WPA2_WPA3 = 1,     ///< default: each client gets the best it supports
+    AP_AUTH_WPA3      = 2,     ///< a client without WPA3 cannot join
+    AP_AUTH_OPEN      = 255,   ///< result of ap_auth_effective() only, never stored
+} ap_auth_t;
+
+/** @brief Mode the setup AP runs with this config on this board.
+ *
+ *  Open if the AP password is shorter than CFG_AP_PW_MIN (only possible as a
+ *  value stored before V2.8.29), else WPA2 on a board without WPA3 for the AP,
+ *  else the stored mode. A stored value outside 0..2 runs as WPA2/WPA3, because
+ *  config_load() does no range check. */
+ap_auth_t ap_auth_effective(const config_t *cfg, const config_form_caps_t *caps);
+
+/** @brief Log name of a mode: "WPA2", "WPA2/WPA3", "WPA3 only" or "open". */
+const char *ap_auth_name(ap_auth_t mode);
+
 /** @brief This build's capabilities, from hal.h. */
 static inline config_form_caps_t config_form_caps_from_hal(void) {
     config_form_caps_t c = {
@@ -99,6 +120,7 @@ static inline config_form_caps_t config_form_caps_from_hal(void) {
         .has_carrier_rev_switch = HAL_HAS_CARRIER_REV_SWITCH,
         .has_lora_fem          = HAL_HAS_LORA_FEM,
         .has_syslog_relp       = HAL_HAS_SYSLOG_RELP,
+        .has_ap_wpa3           = HAL_HAS_AP_WPA3,
 #ifdef HAL_REVC_CARRIER_FIXED
         .carrier_rev_fixed     = HAL_REVC_CARRIER_FIXED,
 #else

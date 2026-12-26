@@ -345,6 +345,21 @@ uint8_t syslog_effective_proto(const config_t *cfg, const config_form_caps_t *ca
     return caps->has_syslog_relp ? cfg->syslog_proto : 0;
 }
 
+ap_auth_t ap_auth_effective(const config_t *cfg, const config_form_caps_t *caps) {
+    if (strlen(cfg->ap_password) < CFG_AP_PW_MIN) return AP_AUTH_OPEN;
+    if (!caps->has_ap_wpa3) return AP_AUTH_WPA2;
+    return cfg->ap_auth <= AP_AUTH_WPA3 ? (ap_auth_t)cfg->ap_auth : AP_AUTH_WPA2_WPA3;
+}
+
+const char *ap_auth_name(ap_auth_t mode) {
+    switch (mode) {
+        case AP_AUTH_WPA2:      return "WPA2";
+        case AP_AUTH_WPA2_WPA3: return "WPA2/WPA3";
+        case AP_AUTH_WPA3:      return "WPA3 only";
+        default:                return "open";
+    }
+}
+
 void config_form_unknown_text(const config_form_result_t *res, char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = 0;
@@ -425,7 +440,7 @@ void config_apply_form(config_t *next, const config_t *prev, char *body,
                     val[0] = '\0';                                  // clear
                 }
             } else if (strcmp(p, "ap_pw") == 0 && strlen(val) < CFG_AP_PW_MIN) {
-                // V2.8.29: the admin password is also the setup AP's WPA2 key,
+                // V2.8.29: the admin password is also the setup AP's WiFi key,
                 // which needs at least 8 characters; a shorter one would run
                 // the setup AP open. Old value kept, reason shown.
                 oor     = true;
@@ -573,6 +588,12 @@ void config_apply_form(config_t *next, const config_t *prev, char *body,
     // V2.8.42: RELP exists only where the board has it; elsewhere a hand-crafted
     // POST cannot store it (the select is not even rendered there).
     if (!caps->has_syslog_relp) next->syslog_proto = 0;
+
+    // V2.8.44: the AP security select is not rendered on a board without WPA3
+    // for the AP. Keep the stored value there: ap_auth_effective() ignores it,
+    // and forcing WPA2 would report "Changed: ap_auth" at the first save, for a
+    // setting that page does not show.
+    if (!caps->has_ap_wpa3) next->ap_auth = prev->ap_auth;
 
     // ftp_ps_dis is greyed out (and force-unchecked) in the UI when the
     // global wifi_ps_dis is ticked, so the form won't POST it. Preserve the

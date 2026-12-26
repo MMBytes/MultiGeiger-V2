@@ -1904,6 +1904,23 @@
  *  Without it the /config transport select is not shown and UDP is used. */
 #define HAL_HAS_SYSLOG_RELP   HAL_HAS_PSRAM
 
+/** @brief WPA3 on the setup AP, selectable on /config (`ap_auth`) — V2.8.44.
+ *
+ *  Tied to PSRAM: with WPA3 on, ESP-IDF runs an extra task with a 6144-byte
+ *  internal stack, plus a queue and buffers per client, for as long as the AP
+ *  is up (wpa_supplicant esp_wpa3.c). Without it the select is not shown and
+ *  the AP runs WPA2; ESP-IDF does not start that task then. */
+#define HAL_HAS_AP_WPA3   HAL_HAS_PSRAM
+
+// With WPA3 compiled out of the AP the default mode cannot work: wpa_supplicant
+// then has no handler for the WPA3 handshake (SAE), and main.c aborts if the
+// WiFi driver refuses the mode. CONFIG_IDF_TARGET is in every real sdkconfig;
+// asking for it first keeps cppcheck and the host tests, which have no
+// sdkconfig, out of this check.
+#if HAL_HAS_AP_WPA3 && defined(CONFIG_IDF_TARGET) && !defined(CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT)
+#error "hal.h: HAL_HAS_AP_WPA3 1 but CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT is off - /config ap_auth needs WPA3 on the access point"
+#endif
+
 /** @brief Extended MQTT state JSON + HA entities (system and per-target
  *         upload stats, cpm5/cpm15) — mqtt.c / mqtt_discovery.c.
  *

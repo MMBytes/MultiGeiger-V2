@@ -55,8 +55,8 @@
 #include "syslog.h"
 #if HAL_HAS_SYSLOG_RELP
 #include "syslog_relp.h"   // V2.8.42: syslog over RELP (sender task)
-#include "config_form.h"   // V2.8.42: syslog_effective_proto / config_form_caps_from_hal
 #endif
+#include "config_form.h"   // ap_auth_effective / syslog_effective_proto / config_form_caps_from_hal
 #include "telemetry.h"          // V2.6.19: standalone mode — neutral column registry
 #include "tls_cert.h"          // V2.8.0: per-device HTTPS credential (PSRAM boards)
 #include "transmission.h"
@@ -1825,12 +1825,27 @@ void app_main(void) {
     apc.ap.ssid_len      = (uint8_t)copy_fixed_field(apc.ap.ssid, sizeof(apc.ap.ssid), g_cfg.ap_name);
     apc.ap.channel       = 1;
     apc.ap.max_connection = 4;
-    if (strlen(g_cfg.ap_password) >= CFG_AP_PW_MIN) {
-        safe_strcpy((char *)apc.ap.password, g_cfg.ap_password, sizeof(apc.ap.password));
-        apc.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    } else {
+    // V2.8.44: security mode from /config (`ap_auth`); WPA2 on boards without
+    // PSRAM. pairwise_cipher stays unset: ESP-IDF then uses CCMP in all three
+    // modes (esp_wifi_types_generic.h, wifi_ap_config_t.authmode).
+    const config_form_caps_t ap_caps = config_form_caps_from_hal();
+    const ap_auth_t ap_mode = ap_auth_effective(&g_cfg, &ap_caps);
+    if (ap_mode == AP_AUTH_OPEN) {
         apc.ap.authmode = WIFI_AUTH_OPEN;
         ESP_LOGW(TAG, "AP password <8 chars — falling back to OPEN AP");
+    } else {
+        safe_strcpy((char *)apc.ap.password, g_cfg.ap_password, sizeof(apc.ap.password));
+        if (ap_mode == AP_AUTH_WPA2) {
+            apc.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        } else {
+            // WPA3 needs protected management frames (PMF). Required only
+            // without WPA2: a WPA2 client may not support them.
+            apc.ap.authmode         = ap_mode == AP_AUTH_WPA3 ? WIFI_AUTH_WPA3_PSK : WIFI_AUTH_WPA2_WPA3_PSK;
+            apc.ap.pmf_cfg.required = ap_mode == AP_AUTH_WPA3;
+            // Accept both ways a client may derive the WPA3 key (older
+            // hunting-and-pecking, newer hash-to-element).
+            apc.ap.sae_pwe_h2e      = WPA3_SAE_PWE_BOTH;
+        }
     }
 
     // Boot in AP-only mode. STA config is deferred until the AP window
@@ -1961,8 +1976,8 @@ void app_main(void) {
     tx_setup();
     lorawan_setup();
 
-    ESP_LOGI(TAG, "AP up: SSID=%s auth=%d (2-min boot window)",
-             g_cfg.ap_name, apc.ap.authmode);
+    ESP_LOGI(TAG, "AP up: SSID=%s security=%s (2-min boot window)",
+             g_cfg.ap_name, ap_auth_name(ap_mode));
     if (!have_sta_creds) {
         ESP_LOGW(TAG, "no WiFi SSID configured — AP-only. "
                  "Join %s and browse to %s://192.168.4.1/config",

@@ -9,6 +9,41 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.44 — The node's own access point now supports WPA3
+
+For all boards with PSRAM. The Heltec WiFi LoRa 32 V2 (both flash sizes) has
+no PSRAM and keeps WPA2 as before. No change in how the nodes measure or
+upload their data.
+
+1. **New setting "Access point security" on `/config`** (section Network), for
+   the WiFi access point the node opens for its setup:
+   - **WPA2/WPA3 (recommended)**, the default: devices with WPA3 use it, older
+     devices still join with WPA2.
+   - **WPA3 only**: devices without WPA3 cannot join.
+   - **WPA2**: as before this version, for a device that cannot join with
+     WPA2/WPA3.
+
+   A change applies after "Save and restart".
+2. **Existing nodes switch to WPA2/WPA3 with this update.** The name and the
+   password of the access point stay the same. A phone with the old WPA2
+   profile joined without entering the password again.
+3. **Before choosing "WPA3 only"**, check that your phone or laptop can join
+   with WPA3. If the node also loses your WiFi, you then need a device with
+   WPA3, or you must erase and flash the node again over USB.
+4. **If a device no longer joins after the setting was changed**, remove
+   ("forget") the network on the device and join again. A device that saved the
+   network as WPA3 does not join a node that was set back to WPA2.
+5. **Memory:** WPA3 needs about 10 KB more while the access point is open.
+6. **Log:** the line `AP up:` now names the mode, for example
+   `security=WPA2/WPA3` (before: `auth=3`), and the list of settings in the
+   log has the new entry `ap_auth`.
+
+Tested on the FeatherS3-D and the QT Py ESP32 Pico with a phone and a Windows
+laptop, and on the Heltec WiFi LoRa 32 V2 (unchanged WPA2). Not tested on the
+SparkFun ESP32-C5.
+
+---
+
 ## V2.8.43 — The status page shows when a stored crash happened
 
 For all boards. No change in how the nodes measure or upload their data.

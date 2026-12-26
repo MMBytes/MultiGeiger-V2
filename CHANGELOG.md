@@ -9,6 +9,15 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.45 — The configuration page is now built in parts to reduce memory usage
+
+All boards now build the `/config` page in small parts instead of one, reducing
+memory usage from about 40 KB to 2 KB.
+No change in how the nodes measure or upload their data, and no change to the
+settings or to the look of the page.
+
+---
+
 ## V2.8.44 — The node's own access point now supports WPA3
 
 For all boards with PSRAM. The Heltec WiFi LoRa 32 V2 (both flash sizes) has

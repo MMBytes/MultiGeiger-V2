@@ -254,6 +254,8 @@ main/                       firmware C sources
   config.c / config_fields.def
                             NVS-backed config, X-macro schema
   http_server.c             web UI (/, /config, /status, /update, /log, /coredump.elf)
+  config_page.c             the /config page, sent section by section
+  page_out.c                buffered page writer behind it (pure, host-tested)
   transmission.c            upload pipeline: Madavi / SC / Radmon / OSM / aqi / GMC / ThingSpeak
   mqtt.c / mqtt_discovery.c MQTT 3.1.1 publish + HA Discovery
   syslog.c                  RFC 5424 syslog client (UDP; routes to RELP when chosen)

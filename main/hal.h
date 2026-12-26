@@ -90,8 +90,6 @@
  *    HAL_LOG_SNAP_SCRATCH_BYTES  snapshot scratch for the wrap-corruption fix —
  *                            small (6 KB) on internal-DRAM-only boards, larger
  *                            (16 KB) when scratch lives in PSRAM (V2.3.24)
- *    HAL_CFG_FORM_BUF_SIZE   /config page render buffer (V2.4.6) — 24 KB on
- *                            internal-DRAM boards, 32 KB where PSRAM backs it
  *    HAL_BOARD_LABEL         V2.8.11: human board name, plain text — the /update
  *                            page shows it as the last check before an image
  *                            lands (http_server.c UPLOAD_PROMPT_BOARD)
@@ -203,21 +201,6 @@
     // still plenty for diagnosing a TX cycle. FeatherS3-D / QT Py rings
     // are in PSRAM and not affected.
     #define HAL_LOG_RING_BYTES      (45 * 1024)  // Internal SRAM only — keep small
-    // V2.4.6: /config form render buffer. 24 KB on Heltec (internal-DRAM-only,
-    // tight; was 16 KB pre-fix). FeatherS3-D / QT Py / XIAO override to
-    // 32 KB (PSRAM-backed, can afford the transient). V2.5.29: bumped 16→24 KB —
-    // the openSenseMap-staging rows (V2.5.26) + a custom MQTT-TLS CA cert pushed
-    // the worst-case page to ~16.9 KB, past the old 16 KB ceiling, truncating the
-    // heltec /config tail (page is one malloc'd buffer; the PSRAM boards' 32 KB
-    // hid it). 24 KB gives ~7 KB slack incl. a 2.4 KB CA cert; the transient
-    // malloc is fine against the heltec's ~64 KB largest free block.
-    // V2.6.24 caveat: with escape buffers now sized to html_esc's 6x worst
-    // case, a maximally metacharacter-dense config could contribute ~23 KB
-    // of escaped content — beyond ANY sane buffer here. That pathological
-    // case is intentionally handled by config_get's loud truncate-and-clamp
-    // (ESP_LOGE) rather than by growing this buffer; realistic configs
-    // (real PEM is metachar-free) stay ~17 KB and fit with slack.
-    #define HAL_CFG_FORM_BUF_SIZE   (24 * 1024)
     // V2.3.24: 4 KB snapshot scratch in internal DRAM. Min_free during FTPS
     // handshake on Heltec is already ~11 KB (free ~110 KB, peak transient
     // demand ~99 KB) so internal-DRAM headroom matters. Realistic writes
@@ -284,11 +267,6 @@
     // V2.3.24: 16 KB snapshot scratch in PSRAM — negligible vs the 4 MB
     // PSRAM pool, and 2× the Heltec margin since the PSRAM cost is free.
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    // V2.4.6: 32 KB /config form render buffer. Doubles the Heltec budget
-    // because PSRAM (and ample internal-DRAM heap) makes the transient cost
-    // a non-issue here. Generous slack for future MQTT TLS PEM textareas
-    // and any further config sections.
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
     // PIN_ANTENNA_SELECT controls the onboard SPDT RF switch (NOT exposed as a
     // user header — this is an MCU↔switch trace internal to the FeatherS3-D).
     // Per the FeatherS3-D pinout silkscreen:
@@ -442,9 +420,6 @@
     // V2.3.24: 16 KB snapshot scratch in PSRAM — same generous margin as
     // FeatherS3-D since the PSRAM cost is negligible.
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    // V2.4.6: 32 KB /config form render buffer. PSRAM-backed board — same
-    // generous bump as FeatherS3-D.
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV pins — wired to QT Py A0 / A1 / SCK castellated pads.
     // V2.4.25 chose this trio so the PCB design ALSO drops onto the Seeed
@@ -562,8 +537,6 @@
     // V2.3.24: 16 KB snapshot scratch in PSRAM — same generous margin as
     // FeatherS3-D / QT Py since the PSRAM cost is negligible.
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    // V2.4.6: 32 KB /config form render buffer — PSRAM-backed board.
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV pins — wired to XIAO D0 / D1 / D8 castellated pads, which
     // physically align with A0 / A1 / SCK on the QT Py PICO footprint.
@@ -666,7 +639,6 @@
     #define HAL_HAS_FUEL_GAUGE      0   // No onboard fuel gauge
     #define HAL_LOG_RING_BYTES      (4 * 1024 * 1024)   // 4 MB of 8 MB PSRAM (as the plain XIAO)
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)     // PSRAM-backed, as the plain XIAO
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)         // PSRAM-backed board
 
     // Geiger / HV pins — Rev C V3 carrier. HV pins as the plain XIAO (pads 1/2).
     // Position    XIAO pad    GPIO    Notes
@@ -808,7 +780,6 @@
     // (closest analog: 2 MB in-package PSRAM, not FeatherS3-D's 8 MB external).
     #define HAL_LOG_RING_BYTES      (1 * 1024 * 1024)   // 1 MB of 2 MB PSRAM (50% headroom)
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV / speaker pins — from the Multigeiger mainboard's J2/J3
     // wiring intent (Pin-Matrix_Heltec_MG_neu-V1.9.ods/.pdf, as amended by
@@ -1134,7 +1105,6 @@
     // (identical 2 MB in-package PSRAM budget).
     #define HAL_LOG_RING_BYTES      (1 * 1024 * 1024)   // 1 MB of 2 MB PSRAM (50% headroom)
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV / speaker / I2C pins — Feather-format header hole positions
     // shared with FeatherS3-D (see design spec §2 for the full position
@@ -1300,7 +1270,6 @@
     // heltec_wifi_lora32_v4_r2).
     #define HAL_LOG_RING_BYTES      (4 * 1024 * 1024)   // 4 MB of 8 MB PSRAM
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV pins — ThingPlus header positions L5/L6/L10 (silkscreen
     // A0/A1/A5). None of these three GPIOs are strapping pins on this chip.
@@ -1423,7 +1392,6 @@
     // future maintainer into 4x-ing this ring into a 2 MB PSRAM pool.
     #define HAL_LOG_RING_BYTES      (1 * 1024 * 1024)
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV pins — header positions L5/L6/L9 (silkscreen A0/A1/A5;
     // this board's A5 sits at L9, one hole short of the full-length
@@ -1534,7 +1502,6 @@
     // (identical 2 MB in-package PSRAM budget).
     #define HAL_LOG_RING_BYTES      (1 * 1024 * 1024)   // 1 MB of 2 MB PSRAM (50% headroom)
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV pins — header positions L5/L6/L10 (silkscreen A0/A1/A5).
     //
@@ -1645,7 +1612,6 @@
     // PSRAM, 50% headroom).
     #define HAL_LOG_RING_BYTES      (1 * 1024 * 1024)
     #define HAL_LOG_SNAP_SCRATCH_BYTES  (16 * 1024)
-    #define HAL_CFG_FORM_BUF_SIZE   (32 * 1024)
 
     // Geiger / HV pins — header positions L5/L6/L10 (silkscreen A0/A1/A5).
     //
@@ -1744,9 +1710,6 @@
 #endif
 #ifndef HAL_LOG_SNAP_SCRATCH_BYTES
 #error "hal.h: this board branch does not define HAL_LOG_SNAP_SCRATCH_BYTES"
-#endif
-#ifndef HAL_CFG_FORM_BUF_SIZE
-#error "hal.h: this board branch does not define HAL_CFG_FORM_BUF_SIZE"
 #endif
 // V2.8.11: board identity. A port without its label used to build and show
 // "(unknown board)" on /update (missed three times); now it does not build.

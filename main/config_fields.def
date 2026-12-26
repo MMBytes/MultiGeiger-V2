@@ -41,7 +41,7 @@
 //   * Boot-time log dump (`config.c`) is intentionally NOT generated from
 //     this schema — it has bespoke grouping and password masking that
 //     would be ugly to derive automatically.
-//   * The HTML form rendering in `http_server.c::config_get` is also NOT
+//   * The HTML form rendering in `config_page.c` is also NOT
 //     generated — too much custom layout (headings, scripts, antenna
 //     gating, brightness dropdown builder). A future revision could move
 //     toward a generated form, but the cost/benefit isn't there yet.

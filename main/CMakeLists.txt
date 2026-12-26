@@ -12,6 +12,8 @@ idf_component_register(
         "main.c"
         "config.c"
         "config_form.c"
+        "config_page.c"
+        "page_out.c"
         "http_server.c"
         "tls_cert.c"
         "tube.c"

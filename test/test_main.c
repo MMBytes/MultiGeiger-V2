@@ -8,7 +8,8 @@
 // `gcc -I test/shim -I main -DBOARD_HELTEC_V2=1 -Wall -Wextra -Werror -std=c11
 // -o test/run test/test_main.c main/history.c main/config_form.c
 // main/ota_guard_logic.c main/syslog_frame.c main/applog_ring.c
-// main/relp_proto.c main/relp_batch.c main/relp_session.c && ./test/run [filter]`
+// main/relp_proto.c main/relp_batch.c main/relp_session.c main/page_out.c
+// main/config_page.c main/tube_types.c && ./test/run [filter]`
 // (Linux/macOS) — the flags and sources are HOST_TEST_CFLAGS / HOST_TEST_SRCS
 // in .github/workflows/_host-test.yml, which CI runs four ways (native,
 // valgrind, ASan+UBSan, -m32) for both build.yml and release.yml.
@@ -19,7 +20,7 @@
 // test/shim/ and whose tube counters are faked in this file. The settings
 // schema main/config_fields.def is checked as data (review 2.1 C3a): NVS key
 // rules, bounds, defaults, and its match with the /config form in
-// main/http_server.c, read as text (so run from the repo root).
+// main/config_page.c, read as text (so run from the repo root).
 // Anything else that depends on IDF / FreeRTOS / hardware (NVS, HTTP handlers,
 // sensor drivers, transmission orchestrator) is out of scope — would need
 // on-target Unity or QEMU, or a shim of its own. Note the boundary this draws for env_api.h: it covers the wire
@@ -2860,8 +2861,8 @@ static int test_html_esc_fuzz_contract(void) {
 // duplicate, a default outside its own bounds) compiled cleanly and surfaced
 // on a node: NVS rejects the key, or the setting can never be saved. The rows
 // below are expanded from the same file, so these tests follow every edit.
-// The /config form side is checked against the source text of http_server.c:
-// the form is one big format string there, not something the host can render.
+// The /config form side is checked against the source text of config_page.c,
+// which also covers fields that the board of this host build does not have.
 
 #include "config.h"   // config_t + CFG_*_MAX; its esp_err.h resolves to test/shim/
 
@@ -2925,6 +2926,26 @@ static char *read_text_file(const char *path) {
 
 // The tests run from the repo root (CI checkout, _test.cmd cd's there).
 #define HTTP_SERVER_SRC "main/http_server.c"
+#define CONFIG_PAGE_SRC "main/config_page.c"   // V2.8.45: the /config form
+
+/** Both web page sources as one text: the scans below must see the form and
+ *  every other place that could show a setting. */
+static char *read_web_sources(void) {
+    char *a = read_text_file(HTTP_SERVER_SRC);
+    char *b = read_text_file(CONFIG_PAGE_SRC);
+    char *both = NULL;
+    if (a && b) {
+        const size_t la = strlen(a), lb = strlen(b);
+        both = malloc(la + lb + 1);
+        if (both) {
+            memcpy(both, a, la);
+            memcpy(both + la, b, lb + 1);
+        }
+    }
+    free(a);
+    free(b);
+    return both;
+}
 
 static int test_schema_expands(void) {
     // A broken expansion (an X_* macro swallowing lines) would make every
@@ -3027,9 +3048,9 @@ static int test_schema_every_key_on_config_form(void) {
     // A setting with no form field cannot be changed from /config, and the
     // pre-clear in config_post() turns every bool absent from the POST off on
     // each save, so a missing checkbox silently resets its setting.
-    char *src = read_text_file(HTTP_SERVER_SRC);
+    char *src = read_web_sources();
     if (!src) {
-        printf("    cannot read %s (run the tests from the repo root)\n", HTTP_SERVER_SRC);
+        printf("    cannot read the page sources (run the tests from the repo root)\n");
         return 0;
     }
     int ok = 1;
@@ -3038,8 +3059,7 @@ static int test_schema_every_key_on_config_form(void) {
         // In the C source the attribute is written name=\"key\".
         snprintf(needle, sizeof(needle), "name=\\\"%s\\\"", k_schema[i].key);
         if (!strstr(src, needle)) {
-            printf("    key '%s' has no form field (%s) in %s\n", k_schema[i].key, needle,
-                   HTTP_SERVER_SRC);
+            printf("    key '%s' has no form field (%s)\n", k_schema[i].key, needle);
             ok = 0;
         }
     }
@@ -3052,9 +3072,9 @@ static int test_schema_every_key_on_config_form(void) {
 // V2.8.26: every secret field on /config is an empty password field whose
 // placeholder (not its value) says whether a secret is stored.
 static int test_config_form_no_secret_values(void) {
-    char *src = read_text_file(HTTP_SERVER_SRC);
+    char *src = read_web_sources();
     if (!src) {
-        printf("    cannot read %s (run the tests from the repo root)\n", HTTP_SERVER_SRC);
+        printf("    cannot read the page sources (run the tests from the repo root)\n");
         return 0;
     }
     int ok = 1;
@@ -3092,19 +3112,23 @@ static int test_config_form_secret_members_only_as_placeholder(void) {
         "osm_access_token", "osm_staging_token", "thingspeak_api_key",
         "thingspeak_pm_api_key", "ftp_password", "mqtt_password", "aqi_token",
     };
-    char *src = read_text_file(HTTP_SERVER_SRC);
+    char *src = read_web_sources();
     if (!src) {
-        printf("    cannot read %s (run the tests from the repo root)\n", HTTP_SERVER_SRC);
+        printf("    cannot read the page sources (run the tests from the repo root)\n");
         return 0;
     }
     int ok = 1;
     EXPECT_INT((int)(sizeof members / sizeof members[0]), (int)k_config_secret_keys_n);
     for (size_t m = 0; m < sizeof members / sizeof members[0]; m++) {
         char needle[64];
-        snprintf(needle, sizeof needle, "s_cfg->%s", members[m]);
+        snprintf(needle, sizeof needle, "->%s", members[m]);   // through any pointer
         const size_t nl = strlen(needle);
-        for (const char *p = strstr(src, needle); p; p = strstr(p + 1, needle)) {
-            const char nx = p[nl];
+        int seen = 0;
+        for (const char *at = strstr(src, needle); at; at = strstr(at + 1, needle)) {
+            const char nx = at[nl];
+            const char *p = at;   // back to the start of the pointer's name
+            while (p > src && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) p--;
+            seen++;
             if (nx == '_' || (nx >= 'a' && nx <= 'z') || (nx >= '0' && nx <= '9')) continue;  // longer name
             static const char via[]   = "secret_placeholder(";
             static const char login[] = "\"admin:%s\", ";
@@ -3124,6 +3148,10 @@ static int test_config_form_secret_members_only_as_placeholder(void) {
                 ok = 0;
             }
         }
+        if (seen == 0) {   // the scan must find the form, or it proves nothing
+            printf("    %s not found in the page sources\n", needle);
+            ok = 0;
+        }
     }
     free(src);
     return ok;
@@ -3131,9 +3159,9 @@ static int test_config_form_secret_members_only_as_placeholder(void) {
 
 // V2.8.26: a password field that is not in the secret list would echo its value.
 static int test_config_form_every_password_input_is_secret(void) {
-    char *src = read_text_file(HTTP_SERVER_SRC);
+    char *src = read_web_sources();
     if (!src) {
-        printf("    cannot read %s (run the tests from the repo root)\n", HTTP_SERVER_SRC);
+        printf("    cannot read the page sources (run the tests from the repo root)\n");
         return 0;
     }
     int ok = 1;
@@ -3161,9 +3189,9 @@ static int test_config_form_fields_are_schema_keys(void) {
     // The reverse direction: a form field whose name is not a schema key is
     // ignored by config_post(), so the user's input is dropped without a
     // message. Only the control keys listed above are allowed to be extra.
-    char *src = read_text_file(HTTP_SERVER_SRC);
+    char *src = read_web_sources();
     if (!src) {
-        printf("    cannot read %s (run the tests from the repo root)\n", HTTP_SERVER_SRC);
+        printf("    cannot read the page sources (run the tests from the repo root)\n");
         return 0;
     }
     int ok = 1, seen = 0;
@@ -3187,14 +3215,152 @@ static int test_config_form_fields_are_schema_keys(void) {
         for (size_t c = 0; c < sizeof(k_form_control_keys) / sizeof(k_form_control_keys[0]); c++)
             if (strcmp(name, k_form_control_keys[c]) == 0) control = true;
         if (!control && !schema_has_key(name)) {
-            printf("    form field '%s' in %s is not in config_fields.def\n", name,
-                   HTTP_SERVER_SRC);
+            printf("    form field '%s' is not in config_fields.def\n", name);
             ok = 0;
         }
     }
     free(src);
     EXPECT_TRUE(seen > 50);   // the scan really found the form, not nothing
     return ok;
+}
+
+// ----------------------------------------------------------------------------
+// page_out.c  (V2.8.45)
+// ----------------------------------------------------------------------------
+// The buffered page writer behind /config. The sink below collects the page
+// and can fail on a chosen call, like a browser that closes the tab.
+
+#include "page_out.h"
+
+typedef struct {
+    char   data[65536];
+    size_t len;
+    int    calls;
+    int    fail_on;   // 0 = never, n = the n-th call fails
+} page_capture_t;
+static page_capture_t g_page_cap;
+
+static bool page_capture_sink(void *ctx, const char *data, size_t len) {
+    page_capture_t *c = ctx;
+    c->calls++;
+    if (c->fail_on && c->calls >= c->fail_on) return false;
+    if (c->len + len >= sizeof(c->data)) return false;
+    memcpy(c->data + c->len, data, len);
+    c->len += len;
+    c->data[c->len] = '\0';
+    return true;
+}
+
+static void page_capture_reset(int fail_on) {
+    g_page_cap.len = 0;
+    g_page_cap.data[0] = '\0';
+    g_page_cap.calls = 0;
+    g_page_cap.fail_on = fail_on;
+}
+
+static int test_page_out_equals_concat_any_cap(void) {
+    // Whatever the buffer size, every piece must arrive complete and in order,
+    // also an escape or a UTF-8 character that falls on the buffer's edge.
+    static const char want[] = "<p>a&quot;b&lt;c&gt;&amp;d\xE2\x80\x94" "e42|12.5|x</p>";
+    for (size_t cap = 1; cap <= 64; cap++) {
+        char buf[64];
+        page_out_t po;
+        page_capture_reset(0);
+        page_out_init(&po, buf, cap, page_capture_sink, &g_page_cap);
+        page_puts(&po, "<p>");
+        page_esc(&po, "a\"b<c>&d\xE2\x80\x94" "e");
+        page_printf(&po, "%lu|%.1f|%s", 42UL, 12.5, "x");
+        page_puts(&po, "</p>");
+        EXPECT_TRUE(page_out_finish(&po));
+        EXPECT_STREQ(g_page_cap.data, want);
+        EXPECT_INT((int)po.sent, (int)strlen(want));
+    }
+    return 1;
+}
+
+static int test_page_esc_matches_html_esc(void) {
+    // The page must show a stored value exactly as html_esc() did before.
+    enum { N = 2400 };   // the longest value on /config, the MQTT CA certificate
+    static char in[4][N + 1], want[ESC_WORST(N)];
+    memset(in[0], '"', N);
+    memset(in[1], '&', N);
+    for (size_t i = 0; i < N; i++) in[2][i] = "MIIB+/=\n<>\"&"[i % 12];
+    in[3][0] = '\0';
+    for (size_t t = 0; t < 4; t++) {
+        char buf[100];
+        page_out_t po;
+        html_esc(in[t], want, sizeof(want));
+        page_capture_reset(0);
+        page_out_init(&po, buf, sizeof(buf), page_capture_sink, &g_page_cap);
+        page_esc(&po, in[t]);
+        EXPECT_TRUE(page_out_finish(&po));
+        EXPECT_STREQ(g_page_cap.data, want);
+    }
+    return 1;
+}
+
+static int test_page_printf_larger_than_buffer(void) {
+    char longer[301], buf[16], want[310];
+    memset(longer, 'y', 300);
+    longer[300] = '\0';
+    snprintf(want, sizeof(want), "ab%s", longer);
+    page_out_t po;
+    page_capture_reset(0);
+    page_out_init(&po, buf, sizeof(buf), page_capture_sink, &g_page_cap);
+    page_puts(&po, "ab");
+    page_printf(&po, "%s", longer);
+    EXPECT_TRUE(page_out_finish(&po));
+    EXPECT_STREQ(g_page_cap.data, want);
+    return 1;
+}
+
+static int test_page_puts_larger_than_buffer(void) {
+    char longer[1001], buf[16], want[1010];
+    memset(longer, 'z', 1000);
+    longer[1000] = '\0';
+    snprintf(want, sizeof(want), "ab%scd", longer);
+    page_out_t po;
+    page_capture_reset(0);
+    page_out_init(&po, buf, sizeof(buf), page_capture_sink, &g_page_cap);
+    page_puts(&po, "ab");
+    page_puts(&po, longer);
+    page_puts(&po, "cd");
+    EXPECT_TRUE(page_out_finish(&po));
+    EXPECT_STREQ(g_page_cap.data, want);
+    return 1;
+}
+
+static int test_page_out_sink_failure_stops(void) {
+    // After a send error nothing more may be sent, or the browser would get a
+    // page with a hole in it.
+    char buf[8];
+    page_out_t po;
+    page_capture_reset(2);
+    page_out_init(&po, buf, sizeof(buf), page_capture_sink, &g_page_cap);
+    for (int i = 0; i < 20; i++) {
+        page_puts(&po, "12345");
+        page_esc(&po, "<&>");
+        page_printf(&po, "%d and a longer text", i);
+    }
+    EXPECT_TRUE(!page_out_finish(&po));
+    EXPECT_TRUE(po.failed);
+    EXPECT_INT(g_page_cap.calls, 2);
+    EXPECT_INT((int)po.sent, (int)g_page_cap.len);
+    return 1;
+}
+
+static int test_page_out_finish_empty(void) {
+    // An empty chunk ends an HTTP response, so it must never be sent.
+    char buf[8];
+    page_out_t po;
+    page_capture_reset(0);
+    page_out_init(&po, buf, sizeof(buf), page_capture_sink, &g_page_cap);
+    page_puts(&po, "");
+    page_esc(&po, "");
+    page_printf(&po, "%s", "");
+    EXPECT_TRUE(page_out_finish(&po));
+    EXPECT_INT(g_page_cap.calls, 0);
+    return 1;
 }
 
 // ----------------------------------------------------------------------------
@@ -3242,9 +3408,56 @@ static bool form_rejected_has(const char *key) {
     return strstr(g_form_res.rejected, key) != NULL;
 }
 
+// ----------------------------------------------------------------------------
+// config_page.c  (V2.8.45)
+// ----------------------------------------------------------------------------
+// The real page, rendered here as on a Heltec V2 (test/shim/esp_http_server.h).
+// The source scans above cover the fields of the other boards.
+
+#include "config_page.h"
+
+esp_err_t httpd_resp_send_chunk(httpd_req_t *req, const char *buf, ssize_t len) {
+    (void)req;
+    if (len == 0) return ESP_OK;   // end of the page
+    return page_capture_sink(&g_page_cap, buf, (size_t)len) ? ESP_OK : ESP_FAIL;
+}
+
+static int test_config_page_escapes_values_and_hides_secrets(void) {
+    static config_t cfg;
+    config_defaults(&cfg);
+#define X_STR(name, size, key, def) \
+    snprintf(cfg.name, sizeof(cfg.name), "%s", config_form_is_secret_key(key) ? "SECRET-42" : "q\"<&>q");
+#define X_U32(name, key, def, lo, hi)
+#define X_U8(name, key, def, lo, hi)
+#define X_F32(name, key, def, lo, hi)
+#define X_BOOL(name, key, def)
+#include "config_fields.def"
+#undef X_STR
+#undef X_U32
+#undef X_U8
+#undef X_F32
+#undef X_BOOL
+    httpd_req_t req = {0};
+    const config_page_ctx_t ctx = {.cfg = &cfg, .chip_id = "q\"<&>q", .mac_str = "00:11"};
+    page_capture_reset(0);
+    EXPECT_INT(config_page_send(&req, &ctx), ESP_OK);
+    EXPECT_TRUE(strstr(g_page_cap.data, "</body></html>") != NULL);
+    EXPECT_TRUE(strstr(g_page_cap.data, "SECRET-42") == NULL);
+    EXPECT_TRUE(strstr(g_page_cap.data, "q\"<") == NULL);
+    int shown = 0;
+    static const char esc[] = "q&quot;&lt;&amp;&gt;q";
+    for (const char *p = strstr(g_page_cap.data, esc); p; p = strstr(p + 1, esc)) shown++;
+    EXPECT_INT(shown, 21);   // 20 text settings on this board and the chip ID
+
+    page_capture_reset(3);   // the connection breaks on the third piece
+    EXPECT_INT(config_page_send(&req, &ctx), ESP_FAIL);
+    EXPECT_INT(g_page_cap.calls, 3);
+    return 1;
+}
+
 /** @brief True if the /config page renders the checkbox `key` on a board with `caps`.
  *
- *  Mirrors the board gates in http_server.c config_get(): the LoRaWAN block
+ *  Mirrors the board gates in config_page.c: the LoRaWAN block
  *  (lora_en, lora_hp) exists only with a LoRa radio, and the LNA box only on a
  *  board with the Heltec front end. lora_hp is greyed (not POSTed) without the
  *  front end; it defaults to false, so that does not matter for a defaults
@@ -6894,6 +7107,13 @@ int main(int argc, char **argv) {
     RUN(test_ap_auth_modes);
     RUN(test_ap_auth_short_password_open);
     RUN(test_ap_auth_bad_value_runs_default);
+    RUN(test_page_out_equals_concat_any_cap);
+    RUN(test_page_esc_matches_html_esc);
+    RUN(test_page_printf_larger_than_buffer);
+    RUN(test_page_puts_larger_than_buffer);
+    RUN(test_page_out_sink_failure_stops);
+    RUN(test_page_out_finish_empty);
+    RUN(test_config_page_escapes_values_and_hides_secrets);
     // V2.8.26: secret fields
     RUN(test_form_secret_empty_keeps);
     RUN(test_form_secret_dash_clears);

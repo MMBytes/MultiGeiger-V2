@@ -14,6 +14,7 @@ exercises the real `main/*.c` code, not a copy of it.
 | `freertos/semphr.h` | `SemaphoreHandle_t`, mutex create/take/give (single-threaded no-ops; create can be made to fail) | `history.c` |
 | `esp_log.h` | `ESP_LOGx` macros that format-check their arguments but print nothing | `history.c` |
 | `esp_err.h` | `esp_err_t`, common `ESP_*` codes, `esp_err_to_name()` | `config.h` (via `config_form.h`), `transmission.h` (planned) |
+| `esp_http_server.h` | `httpd_req_t`, `httpd_resp_send_chunk()` (defined in the test) | `config_page.c` |
 | `driver/i2c_master.h` | opaque I2C bus / device handle types | `pm_sensor.h` via `transmission.h` (planned) |
 
 Include order matters: the build passes `-I test/shim -I main`. A quoted

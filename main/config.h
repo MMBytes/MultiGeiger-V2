@@ -56,9 +56,7 @@
 #define CFG_MQTT_CA_CERT_MAX 2400 // PEM-encoded CA cert for Mode B (custom CA).
                                   //   Sized for typical RSA-4096 self-signed CA
                                   //   (~2.2-2.6 KB PEM) with comfortable headroom.
-                                  //   Stored verbatim in NVS; URL-encoded form
-                                  //   POST stays well under the per-board form
-                                  //   buffer (HAL_CFG_FORM_BUF_SIZE in hal.h).
+                                  //   Stored verbatim in NVS.
 #define CFG_SYSLOG_HOST_MAX  63   // syslog server FQDN / IPv4 — RFC 1123 cap
 #define CFG_LORA_EUI_MAX     16   // DevEUI/JoinEUI: exactly 16 hex chars
 #define CFG_LORA_KEY_MAX     32   // AppKey: exactly 32 hex chars

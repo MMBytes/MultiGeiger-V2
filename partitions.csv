@@ -13,9 +13,9 @@
 # the app, not the partition table itself) — same constraint that applied
 # to V2.3.16's 4 MB factory-removal.
 #
-# User config + WiFi creds live in NVS at 0x9000. OTA and `idf.py flash` leave
-# it alone; the merged image (web flasher, esptool at 0x0) ERASES it, because
-# the image fills the gap between partition table and app with 0xFF.
+# User config + WiFi creds live in NVS at 0x9000. OTA, `idf.py flash` and the
+# web flasher without "erase" leave it alone; the merged image (esptool at 0x0)
+# ERASES it, because it fills the gap between partition table and app with 0xFF.
 #
 # Tail at 0x630000–0x800000 (1.825 MB) still reserved for future spiffs/littlefs.
 #

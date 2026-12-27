@@ -8,9 +8,12 @@
   <!--
     ESP Web Tools "Install" page for MultiGeiger V2.
 
-    Flashes the per-board MERGED firmware image (bootloader + partition table
-    + ota_data + app, written at flash offset 0x0) directly from the browser
-    over Web Serial — no esptool, no Python, no CLI.
+    Flashes the board's four firmware parts (bootloader, partition table,
+    ota_data, app) at their own addresses directly from the browser over Web
+    Serial — no esptool, no Python, no CLI. Separate parts and not the merged
+    image, because that one also overwrites the stored settings (NVS); this
+    way they are only lost when the user ticks "erase".
+    .github/scripts/check_flasher_parts.py checks the addresses at release.
 
     Multi-board note: ESP Web Tools auto-selects a build by *chip family*
     (ESP32 / ESP32-S3), but four of our boards are all plain "ESP32" and six
@@ -119,6 +122,9 @@
           version rather than a local file.
         </span>
       </esp-web-install-button>
+      <p style="margin-bottom:0;">The installer asks whether to erase the
+        device. <strong>Tick it for a new board.</strong> Leave it unticked to
+        keep the settings of a board that already runs MultiGeiger&nbsp;V2.</p>
     </div>
   </div>
 
@@ -129,7 +135,8 @@
     <p class="step">• Join the WiFi network named after the device — by default
       <code>esp32-&lt;number&gt;</code> (its unique chip ID, e.g.
       <code>esp32-1234567</code>), password <code>ESP32Geiger</code>.</p>
-    <p class="step">• Browse to <code>http://192.168.4.1/config</code> to enter
+    <p class="step">• Browse to <code>http://192.168.4.1/config</code> (user:
+      <code>admin</code>, password same as the WiFi password above) to enter
       your WiFi credentials and the rest of the settings.</p>
     <p class="step" style="margin-bottom:0;">The board then reboots onto your
       network. From then on it updates over-the-air — no cable needed.</p>
@@ -137,8 +144,9 @@
 
   <div class="note">
     <strong>Need to recover a bricked or mis-flashed board?</strong>
-    Pick the board above and flash again — the merged image rewrites the
-    bootloader and partition table from scratch. If the device won’t enter
+    Pick the board above and flash again — this rewrites the bootloader,
+    partition table and firmware. Tick “erase” if that alone doesn’t help or if
+    you forgot the password; it also deletes all settings. If the device won’t enter
     download mode automatically, hold its <code>BOOT</code> button while
     pressing <code>RESET</code>, then release <code>BOOT</code>.
   </div>

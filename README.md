@@ -172,7 +172,7 @@ Deferred for future work: signed OTA images, NVS encryption, rate limiting. The 
 
 Every [release](https://github.com/MMBytes/MultiGeiger-V2/releases) attaches per-board artefacts. Pick the bundle that matches your board — see the release notes for the file naming.
 
-**Browser-based first flash (no tools needed):** The [MultiGeiger-V2 web flasher](https://mmbytes.github.io/MultiGeiger-V2/) supports Chrome / Edge via the WebSerial API — connect the board over USB, select your board, and flash the latest release directly from the browser.
+**Browser-based first flash (no tools needed):** The [MultiGeiger-V2 web flasher](https://mmbytes.github.io/MultiGeiger-V2/) supports Chrome / Edge via the WebSerial API — connect the board over USB, select your board, and flash the latest release directly from the browser. Tick "erase" for a new board; without it, a board that already runs this firmware keeps its settings.
 
 **`esptool` first flash:** Install [`esptool`](https://github.com/espressif/esptool) (`pip install esptool`); replace `COM3` with your actual serial port.
 
@@ -184,7 +184,7 @@ esptool --chip esp32 --port COM3 write-flash 0x0 geiger_v2_merged_heltec_v2.bin
 
 Use `--chip esp32s3` for the ESP32-S3 boards and `--chip esp32c5` for the SparkFun Thing Plus ESP32-C5. FeatherS3-D additionally needs `--before no-reset --after no-reset` and the BOOT+RST button dance.
 
-The merged image bundles the bootloader, partition table, OTA slot pointer, and the app at their correct flash offsets — a single-file factory flash. Each release also attaches the separate parts (`bootloader_<board>.bin`, `partition-table_<board>.bin`, `ota_data_initial_<board>.bin`), the matching debug symbols (`elf_<board>.zip`, for decoding a coredump) and a `SHA256SUMS` file.
+The merged image bundles the bootloader, partition table, OTA slot pointer, and the app at their correct flash offsets — a single-file factory flash. **It erases all stored settings, including WiFi.** Each release also attaches the separate parts (`bootloader_<board>.bin`, `partition-table_<board>.bin`, `ota_data_initial_<board>.bin`), the matching debug symbols (`elf_<board>.zip`, for decoding a coredump) and a `SHA256SUMS` file.
 
 **Upgrading a device already running this firmware:**
 

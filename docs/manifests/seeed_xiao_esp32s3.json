@@ -7,8 +7,20 @@
       "chipFamily": "ESP32-S3",
       "parts": [
         {
-          "path": "../firmware/geiger_v2_merged_seeed_xiao_esp32s3.bin",
+          "path": "../firmware/bootloader_seeed_xiao_esp32s3.bin",
           "offset": 0
+        },
+        {
+          "path": "../firmware/partition-table_seeed_xiao_esp32s3.bin",
+          "offset": 32768
+        },
+        {
+          "path": "../firmware/ota_data_initial_seeed_xiao_esp32s3.bin",
+          "offset": 61440
+        },
+        {
+          "path": "../firmware/geiger_v2_seeed_xiao_esp32s3.bin",
+          "offset": 131072
         }
       ]
     }

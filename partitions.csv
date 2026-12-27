@@ -11,8 +11,12 @@
 # needed once flashed). One-time cable reflash required for currently-
 # deployed devices because partition layout changed (esp_ota only updates
 # the app, not the partition table itself) — same constraint that applied
-# to V2.3.16's 4 MB factory-removal. NVS stays at 0x9000 unchanged so user
-# config + WiFi creds survive the merged-bin flash (do NOT erase_flash).
+# to V2.3.16's 4 MB factory-removal.
+#
+# User config + WiFi creds live in NVS at 0x9000. OTA and `idf.py flash` leave
+# it alone; the merged image (web flasher, esptool at 0x0) ERASES it, because
+# the image fills the gap between partition table and app with 0xFF.
+#
 # Tail at 0x630000–0x800000 (1.825 MB) still reserved for future spiffs/littlefs.
 #
 # Name,     Type, SubType, Offset,   Size,      Flags

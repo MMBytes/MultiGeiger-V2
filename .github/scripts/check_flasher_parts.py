@@ -106,10 +106,15 @@ def main():
         sys.exit(2)
     manifests = pathlib.Path(sys.argv[1])
     bins = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else None
-    targets = dict(re.findall(r'BOARD STREQUAL "(\w+)"\)(?:(?!BOARD STREQUAL).)*?set\(IDF_TARGET "(\w+)"',
-                              CMAKE.read_text(encoding="utf-8"), re.S))
+    cmake = re.sub(r"(?m)^\s*#.*$", "", CMAKE.read_text(encoding="utf-8"))
+    targets = dict(re.findall(r'BOARD STREQUAL "(\w+)"\)(?:(?!BOARD STREQUAL).)*?set\(IDF_TARGET "(\w+)"', cmake, re.S))
     files = sorted(manifests.glob("*.json"))
-    problems = [(m.stem, e) for m in files for e in check(m, targets.get(m.stem), bins)]
+    problems = []
+    for m in files:
+        try:
+            problems += [(m.stem, e) for e in check(m, targets.get(m.stem), bins)]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            problems.append((m.stem, f"malformed manifest: {e!r}"))
     boards = {m.stem for m in files}
     for f in bins.glob("geiger_v2_merged_*.bin") if bins else ():
         b = f.stem.removeprefix("geiger_v2_merged_")

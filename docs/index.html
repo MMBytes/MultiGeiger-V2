@@ -13,10 +13,11 @@
     Serial — no esptool, no Python, no CLI. Separate parts and not the merged
     image, because that one also overwrites the stored settings (NVS); this
     way they are only lost when the user ticks "erase".
-    .github/scripts/check_flasher_parts.py checks the addresses at release.
+    .github/scripts/check_flasher_parts.py checks the addresses on every push
+    and at release.
 
     Multi-board note: ESP Web Tools auto-selects a build by *chip family*
-    (ESP32 / ESP32-S3), but four of our boards are all plain "ESP32" and six
+    (ESP32 / ESP32-S3), but four of our boards are all plain "ESP32" and seven
     are all "ESP32-S3" (plus one ESP32-C5), so chip-family auto-detection
     cannot tell them apart.
     The board <select> below resolves that by pointing the install button at a
@@ -123,8 +124,8 @@
         </span>
       </esp-web-install-button>
       <p style="margin-bottom:0;">The installer asks whether to erase the
-        device. <strong>Tick it for a new board.</strong> Leave it unticked to
-        keep the settings of a board that already runs MultiGeiger&nbsp;V2.</p>
+        device. <strong>Tick it unless the board already runs
+        MultiGeiger&nbsp;V2</strong> and you want to keep its settings.</p>
     </div>
   </div>
 

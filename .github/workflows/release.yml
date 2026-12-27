@@ -6,7 +6,7 @@
 #   git tag V2.4.2 && git push --tags
 #       OR  Actions tab → "release" → "Run workflow" → enter the existing tag
 #
-# Gates run cheapest-first so a bad tag fails in seconds, not after an 11-board
+# Gates run cheapest-first so a bad tag fails in seconds, not after a 12-board
 # build: host-test + cppcheck + changelog preflight → build (merge + stage) →
 # release → pages. The host-test and cppcheck gates and the board matrix are
 # reusable workflows shared with build.yml (_host-test.yml / _cppcheck.yml /
@@ -96,6 +96,13 @@ jobs:
 
       - name: Board lists consistent
         run: .github/scripts/check_board_lists.sh
+
+      # Manifests only, so a mistake stops the release before anything is built;
+      # the pages job repeats this against the firmware files. Tags up to V2.8.45
+      # do not have the script (this job checks out the tag's own files).
+      - name: Web flasher manifests correct
+        if: hashFiles('.github/scripts/check_flasher_parts.py') != ''
+        run: python3 .github/scripts/check_flasher_parts.py docs/manifests
 
   # Reusable board matrix; release:true → build + merge-bin + VERSION_STR==tag
   # check + staged board-suffixed artefacts (release-<board>) for the release job.

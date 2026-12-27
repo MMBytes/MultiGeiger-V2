@@ -7,7 +7,7 @@
 #                  private-network data. See .github/scripts/pii_check.sh for
 #                  the patterns and why they are generic. The same script is
 #                  the optional local pre-commit hook (.githooks/pre-commit).
-#   board-lists  — the board names agree across the nine places they
+#   board-lists  — the board names agree across the ten places they
 #                  are spelled out. See .github/scripts/check_board_lists.sh.
 
 name: repo-checks
@@ -73,3 +73,5 @@ jobs:
         uses: actions/checkout@v7
       - name: Compare every board list against CMakeLists.txt
         run: .github/scripts/check_board_lists.sh
+      - name: Check the web flasher manifests (chip, parts, addresses, erase prompt)
+        run: python3 .github/scripts/check_flasher_parts.py docs/manifests

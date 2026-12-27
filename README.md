@@ -172,7 +172,7 @@ Deferred for future work: signed OTA images, NVS encryption, rate limiting. The 
 
 Every [release](https://github.com/MMBytes/MultiGeiger-V2/releases) attaches per-board artefacts. Pick the bundle that matches your board — see the release notes for the file naming.
 
-**Browser-based first flash (no tools needed):** The [MultiGeiger-V2 web flasher](https://mmbytes.github.io/MultiGeiger-V2/) supports Chrome / Edge via the WebSerial API — connect the board over USB, select your board, and flash the latest release directly from the browser. Tick "erase" for a new board; without it, a board that already runs this firmware keeps its settings.
+**Browser-based first flash (no tools needed):** The [MultiGeiger-V2 web flasher](https://mmbytes.github.io/MultiGeiger-V2/) supports Chrome / Edge via the WebSerial API — connect the board over USB, select your board, and flash the latest release directly from the browser. Tick "erase" unless the board already runs this firmware and you want to keep its settings.
 
 **`esptool` first flash:** Install [`esptool`](https://github.com/espressif/esptool) (`pip install esptool`); replace `COM3` with your actual serial port.
 

@@ -6,25 +6,32 @@ table, OTA slot pointer, app) so that the stored settings (NVS) are left alone
 unless the user ticks "erase". The part addresses in docs/manifests/*.json are
 written by hand and the bootloader address depends on the chip; a wrong one
 gives a board that does not start. For every manifest this script checks that:
-  1. it lists exactly the four parts of its board, they exist, and no two of
-     them share a 4 KB flash sector;
-  2. the parts, placed at their addresses with 0xFF between them, are byte for
-     byte the merged image that ESP-IDF built for the same board;
+  1. it names the chip that CMakeLists.txt builds the board for, asks before
+     erasing (without that key ESP Web Tools erases the chip unasked), and lists
+     exactly the four parts of its board at the addresses for that chip.
+With the firmware files (at release) it also checks that:
+  2. the parts exist, no two of them share a 4 KB flash sector and, placed at
+     their addresses with 0xFF between them, they are byte for byte the merged
+     image that ESP-IDF built for the same board;
   3. no part touches the sectors of the NVS partition named in the partition
      table being flashed.
 It also checks that every merged image has a manifest.
 
-Usage: check_flasher_parts.py <manifest dir> <dir with all release .bin files>
+Usage: check_flasher_parts.py <manifest dir> [<dir with all release .bin files>]
 Exit:  0 = all boards OK, 1 = at least one problem (printed), 2 = usage.
 """
 import json
 import pathlib
+import re
 import struct
 import sys
 
 SECTOR = 0x1000
 PT_OFFSET = 0x8000
-PARTS = ("bootloader", "partition-table", "ota_data_initial", "geiger_v2")
+PARTS = {"partition-table": PT_OFFSET, "ota_data_initial": 0xF000, "geiger_v2": 0x20000}
+# IDF_TARGET -> (chipFamily of ESP Web Tools, bootloader address)
+CHIPS = {"esp32": ("ESP32", 0x1000), "esp32s3": ("ESP32-S3", 0x0), "esp32c5": ("ESP32-C5", 0x2000)}
+CMAKE = pathlib.Path(__file__).resolve().parents[2] / "CMakeLists.txt"
 
 
 def sectors(start, size):
@@ -40,16 +47,27 @@ def data_partition(table, subtype):
     return None
 
 
-def check(manifest, bins):
+def check(manifest, target, bins):
     board = manifest.stem
-    builds = json.loads(manifest.read_text(encoding="utf-8"))["builds"]
+    if target not in CHIPS:
+        return [f"no known IDF_TARGET for this board in CMakeLists.txt: {target}"]
+    family, boot_offset = CHIPS[target]
+    m = json.loads(manifest.read_text(encoding="utf-8"))
+    if m.get("new_install_prompt_erase") is not True:
+        return ["new_install_prompt_erase is not true: the installer would erase the settings without asking"]
+    builds = m["builds"]
     if len(builds) != 1:
         return [f"{len(builds)} builds, expected exactly 1"]
+    if builds[0]["chipFamily"] != family:
+        return [f"chipFamily is {builds[0]['chipFamily']}, but the board is built for {family}"]
     # ota_data_initial is all 0xFF, so the comparison below cannot miss it; but
     # without it a node that was updated over the air keeps booting its OLD slot.
-    names = sorted(p["path"] for p in builds[0]["parts"])
-    if names != sorted(f"../firmware/{n}_{board}.bin" for n in PARTS):
-        return [f"parts are not exactly {', '.join(PARTS)} of this board: {names}"]
+    wanted = {f"../firmware/{n}_{board}.bin": off for n, off in {"bootloader": boot_offset, **PARTS}.items()}
+    listed = {p["path"]: p["offset"] for p in builds[0]["parts"]}
+    if listed != wanted or len(builds[0]["parts"]) != len(wanted):
+        return [f"parts are {listed}, expected {wanted}"]
+    if bins is None:
+        return []
     parts = []
     for p in builds[0]["parts"]:
         f = bins / p["path"].rsplit("/", 1)[-1]
@@ -83,13 +101,17 @@ def check(manifest, bins):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    manifests, bins = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    if len(sys.argv) not in (2, 3):
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    manifests = pathlib.Path(sys.argv[1])
+    bins = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else None
+    targets = dict(re.findall(r'BOARD STREQUAL "(\w+)"\)(?:(?!BOARD STREQUAL).)*?set\(IDF_TARGET "(\w+)"',
+                              CMAKE.read_text(encoding="utf-8"), re.S))
     files = sorted(manifests.glob("*.json"))
-    problems = [(m.stem, e) for m in files for e in check(m, bins)]
+    problems = [(m.stem, e) for m in files for e in check(m, targets.get(m.stem), bins)]
     boards = {m.stem for m in files}
-    for f in bins.glob("geiger_v2_merged_*.bin"):
+    for f in bins.glob("geiger_v2_merged_*.bin") if bins else ():
         b = f.stem.removeprefix("geiger_v2_merged_")
         if b not in boards:
             problems.append((b, "released board without a manifest"))
@@ -98,7 +120,8 @@ def main():
     for board, e in problems:
         print(f"::error::web flasher {board}: {e}")
     if not problems:
-        print(f"web flasher parts OK: {len(files)} boards match their merged image, settings untouched")
+        done = "match their merged image, settings untouched" if bins else "have the right chip, parts and addresses"
+        print(f"web flasher parts OK: {len(files)} boards {done}")
     sys.exit(1 if problems else 0)
 
 

@@ -9,6 +9,24 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.46 — MQTT client updated to esp-mqtt 1.2.0, web flasher keeps the settings
+
+For all boards. No change in how the nodes measure or upload their data, and
+no change to the settings.
+
+1. **The MQTT client library is esp-mqtt 1.2.0 (was 1.1.0).** A node that is
+   waiting to reconnect to an unreachable broker now stops MQTT within
+   milliseconds instead of up to a quarter of a second, for example before a
+   firmware update. The library also protects its message queue better when
+   several tasks use it. RAM use grows by about 0.4 KB.
+2. **The web flasher keeps the settings of a board that already runs this
+   firmware**, unless you tick "erase". Until now it always deleted them.
+   Tick "erase" for a new board or one that ran other firmware.
+3. **The web flasher uses ESP Web Tools 10.5.2 (was 10.4.0)**, and its page
+   names the login for `/config`.
+
+---
+
 ## V2.8.45 — The configuration page is now built in parts to reduce memory usage
 
 All boards now build the `/config` page in small parts instead of one, reducing

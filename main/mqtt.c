@@ -365,7 +365,10 @@ void mqtt_init(const config_t *cfg, const char *chip_id) {
     // the event handler are microseconds wide: a flag stuck at true is
     // bounded by the 25 s caps; a flag read as false just as an attempt
     // begins would let one stop wait for the rest of that attempt.
-    // Depends on esp-mqtt 1.1.0's WAIT_RECONNECT loop (mqtt_client.c): re-read
+    // V2.8.46: esp-mqtt 1.2.0's esp_mqtt_client_stop() does wake that sleep
+    // (STOP_REQ_BIT), so the short value is only a second safeguard now. A
+    // stop during a running connect attempt still waits for the attempt.
+    // Depends on esp-mqtt 1.2.0's WAIT_RECONNECT loop (mqtt_client.c): re-read
     // it whenever the component is upgraded.
     // esp-mqtt prints "Client force reconnect requested" at INFO on every
     // esp_mqtt_client_reconnect() call, before checking its state, and the

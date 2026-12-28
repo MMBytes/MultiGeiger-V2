@@ -69,6 +69,10 @@ docs/superpowers/
 docs/scripts/
 docs/rainfall_data/
 
+# Claude Code settings and instructions (machine-local, name deployment details)
+.claude/
+CLAUDE.local.md
+
 # Host-test binaries (V2.8.8): _test.cmd builds test/run.exe and deletes it
 # after the run; CI builds test/run, test/run_san and test/run32. None of
 # them belong in the repository if a run is interrupted or done by hand.

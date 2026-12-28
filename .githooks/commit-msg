@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Commit-msg hook: refuse a commit whose MESSAGE contains private data
+# (LAN / MAC / hostname / user-path shapes). The pre-commit hook scans only
+# the staged diff, and CI scans messages only after the push, when they are
+# already public.
+#
+# Enabled together with pre-commit:  git config core.hooksPath .githooks
+# Bypass for a deliberate exception:  git commit --no-verify
+set -o pipefail
+# Git's own template comments and the diff added by `commit -v` are not part
+# of the message.
+sed -e '/^# -* >8 -*$/,$d' -e '/^#/d' "$1" |
+  "$(git rev-parse --show-toplevel)/.github/scripts/pii_check.sh" --stdin "commit message"

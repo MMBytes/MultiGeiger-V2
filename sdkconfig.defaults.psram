@@ -13,17 +13,28 @@
 # --- V2.5.34: ESP-IDF Wi-Fi roaming app -------------------------------------
 # Recovers a node stuck on a weak/distant mesh BSSID after a beacon-timeout
 # reconnect. Keys below: low-RSSI trigger @ -72 dBm + LEGACY roam (works without
-# AP 802.11k/v); periodic-scan monitor off; 802.11v/BTM left off via its unmet
+# AP 802.11k/v); 802.11v/BTM left off via its unmet
 # WNM_SUPPORT dependency (setting it would trip a kconfig advisory). Full rationale
 # + the reconnect-ownership handoff live in CHANGELOG.md (V2.5.34) and main.c's
 # EV_DISCONNECTED comment — kept there to avoid a third drifting copy.
 # EXPERIMENTAL (gated by IDF_EXPERIMENTAL_FEATURES) — bench-validate on one node.
+# Since V2.8.47 these are build defaults only: /config decides at run time
+# (default off).
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_ESP_WIFI_ENABLE_ROAMING_APP=y
 CONFIG_ESP_WIFI_ROAMING_LOW_RSSI_ROAMING=y
 CONFIG_ESP_WIFI_ROAMING_LOW_RSSI_THRESHOLD=-72
-CONFIG_ESP_WIFI_ROAMING_PERIODIC_SCAN_MONITOR=n
 CONFIG_ESP_WIFI_ROAMING_LEGACY_ROAMING=y
+# V2.8.47: periodic scan, for a node that joined a far access point and is weak
+# from the start (the low-RSSI trigger misses that). On/off, signal limit,
+# interval and dB difference come from /config (main.c apply_roaming_config(),
+# off by default): both triggers must be compiled in here so that /config can
+# turn them on. Interval: 255 s at most, ESP-IDF stores it in 8 bits although
+# its Kconfig range goes to 1500.
+CONFIG_ESP_WIFI_ROAMING_PERIODIC_SCAN_MONITOR=y
+CONFIG_ESP_WIFI_ROAMING_PERIODIC_SCAN_THRESHOLD=-72
+CONFIG_ESP_WIFI_ROAMING_SCAN_MONITOR_INTERVAL=240
+CONFIG_ESP_WIFI_ROAMING_SCAN_ROAM_RSSI_DIFF=10
 
 # --- V2.6.18: lwIP TCP receive-mailbox depth --------------------------------
 # Stock IDF default (6) queues at most 6 unread TCP segments (6*1440B MSS =

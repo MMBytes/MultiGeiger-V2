@@ -72,6 +72,23 @@ X_BOOL(wifi_ht20_only,         "wifi_ht20",  false)
 X_BOOL(wifi_ps_disabled,       "wifi_ps_dis", false)
 X_BOOL(use_external_antenna,   "wifi_ext_a", false)
 
+// V2.8.47: search for a stronger access point while the WiFi signal is weak
+// (ESP-IDF roaming app; main.c apply_roaming_config() has the details). Off by
+// default: most networks have one access point, where each search is wasted.
+// Read at the switch to WiFi client mode (reboot-required); boards without the roaming app
+// (HAL_HAS_WIFI_ROAMING 0) ignore all four.
+//   wifi_roam_weak_dbm   "weak" = at or below minus this many dBm (stored
+//                        without the sign; X_U8 has no negative values)
+//   wifi_roam_interval_s seconds between searches; ESP-IDF keeps it in 8 bits,
+//                        so 255 is the hard limit
+//   wifi_roam_min_gain_db the interval search changes only to an access point at
+//                        least this much stronger (no jumping back and forth);
+//                        the search at a signal drop takes any stronger one
+X_BOOL(wifi_roam_enable,       "roam_en",   false)
+X_U8  (wifi_roam_weak_dbm,     "roam_rssi",  72,       50,      90)
+X_U8  (wifi_roam_interval_s,   "roam_int",   240,      60,      250)
+X_U8  (wifi_roam_min_gain_db,  "roam_diff",  10,       5,       20)
+
 // V2.8.0 (design D13): opt-in TLS for the web UI. Off by default so a point
 // release never moves a deployed node to :443 and a browser trust prompt on
 // its own; shown on /config only on HAL_HAS_HTTPS (PSRAM) boards and applied

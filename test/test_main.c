@@ -3463,12 +3463,15 @@ static int test_config_page_escapes_values_and_hides_secrets(void) {
  *  front end; it defaults to false, so that does not matter for a defaults
  *  body. https_en and sd_stand are gated by
  *  HAL_HAS_HTTPS / HAL_HAS_SD_CARD, which the caps do not carry; both default
- *  to false, so a defaults body never contains them anyway. Keep this in step
+ *  to false, so a defaults body never contains them anyway. roam_en exists only
+ *  with the roaming app; it defaults to false too, so its line matters only if
+ *  that default changes. Keep this in step
  *  with the page: a box missing here but shown there hides a real POST.
  */
 static bool form_page_shows(const char *key, const config_form_caps_t *caps) {
     if (strcmp(key, "lora_en") == 0 || strcmp(key, "lora_hp") == 0) return caps->has_lorawan;
     if (strcmp(key, "lora_lna") == 0) return caps->has_lorawan && caps->has_lora_fem;
+    if (strcmp(key, "roam_en") == 0) return caps->has_wifi_roaming;
     return true;
 }
 
@@ -3502,7 +3505,68 @@ static int test_form_roundtrip_unchanged(void) {
     caps.has_lorawan = true;                                // XIAO + Wio: bare SX1262
     if (!form_roundtrip_check(&caps)) return 0;
     caps.has_lora_fem = true;                               // Heltec V4: front end
+    if (!form_roundtrip_check(&caps)) return 0;
+    caps.has_wifi_roaming = true;                           // V2.8.47: every PSRAM board
     return form_roundtrip_check(&caps);
+}
+
+// V2.8.47: search for a stronger access point (roam_en, roam_rssi, roam_int, roam_diff).
+
+static int test_form_roam_defaults(void) {
+    form_reset();
+    EXPECT_TRUE(!g_form_prev.wifi_roam_enable);       // most networks have one access point
+    EXPECT_INT(g_form_prev.wifi_roam_weak_dbm, 72);   // stored without the minus sign
+    EXPECT_INT(g_form_prev.wifi_roam_interval_s, 240);
+    EXPECT_INT(g_form_prev.wifi_roam_min_gain_db, 10);
+    return 1;
+}
+
+static int test_form_roam_values_kept(void) {
+    config_form_caps_t caps = form_caps_none();
+    caps.has_wifi_roaming = true;
+    form_reset();
+    form_apply("roam_en=on&roam_rssi=80&roam_int=120&roam_diff=6", &caps);
+    EXPECT_TRUE(g_form_next.wifi_roam_enable);
+    EXPECT_INT(g_form_next.wifi_roam_weak_dbm, 80);
+    EXPECT_INT(g_form_next.wifi_roam_interval_s, 120);
+    EXPECT_INT(g_form_next.wifi_roam_min_gain_db, 6);
+    EXPECT_STREQ(g_form_res.rejected, "");
+    form_reset();
+    form_apply("roam_rssi=80&roam_int=120", &caps);   // box unticked
+    EXPECT_TRUE(!g_form_next.wifi_roam_enable);
+    return 1;
+}
+
+static int test_form_roam_out_of_range_rejected(void) {
+    // ESP-IDF keeps the interval in 8 bits: 256 and more must never be stored.
+    config_form_caps_t caps = form_caps_none();
+    caps.has_wifi_roaming = true;
+    static const char *const bad[] = {"roam_int=59", "roam_int=251", "roam_int=600", "roam_rssi=49", "roam_rssi=91",
+                                      "roam_diff=0", "roam_diff=4", "roam_diff=21"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        form_reset();
+        form_apply(bad[i], &caps);
+        EXPECT_INT(g_form_next.wifi_roam_interval_s, 240);
+        EXPECT_INT(g_form_next.wifi_roam_weak_dbm, 72);
+        EXPECT_INT(g_form_next.wifi_roam_min_gain_db, 10);
+        EXPECT_TRUE(g_form_res.rejected[0] != '\0');
+    }
+    return 1;
+}
+
+static int test_form_roam_kept_without_roaming(void) {
+    // The page of such a board does not show the settings: a save must not change them.
+    const config_form_caps_t caps = form_caps_none();
+    form_reset();
+    g_form_prev.wifi_roam_enable = true;
+    form_apply("save=1", &caps);
+    EXPECT_TRUE(g_form_next.wifi_roam_enable);
+    form_reset();
+    form_apply("roam_rssi=80&roam_int=120&roam_diff=6", &caps);
+    EXPECT_INT(g_form_next.wifi_roam_min_gain_db, 10);
+    EXPECT_INT(g_form_next.wifi_roam_weak_dbm, 72);
+    EXPECT_INT(g_form_next.wifi_roam_interval_s, 240);
+    return 1;
 }
 
 static int test_form_preclears_bools(void) {
@@ -7075,6 +7139,10 @@ int main(int argc, char **argv) {
 
     printf("== config_form (review 2.1 C3b) ==\n");
     RUN(test_form_roundtrip_unchanged);
+    RUN(test_form_roam_defaults);                      // V2.8.47
+    RUN(test_form_roam_values_kept);
+    RUN(test_form_roam_out_of_range_rejected);
+    RUN(test_form_roam_kept_without_roaming);
     RUN(test_form_preclears_bools);
     RUN(test_form_url_decodes);
     RUN(test_form_oled_step);

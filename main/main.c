@@ -14,6 +14,9 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
+#include "esp_roaming.h"        // V2.8.47: roam_get/set_config_params
+#endif
 #include "nvs_flash.h"
 
 #include "als.h"
@@ -442,6 +445,55 @@ static void apply_radio_limits_sta(void) {
         ESP_LOGI(TAG, "STA bandwidth = %s (ht20_only=%d)",
                  (bw == WIFI_BW20) ? "20MHz" : "40MHz", g_cfg.wifi_ht20_only);
     }
+}
+
+// --- WiFi roaming (V2.8.47) --------------------------------------------------
+//
+// The ESP-IDF roaming app searches for a stronger access point on two triggers.
+// The low-signal one fires when the signal DROPS below a limit; a node that
+// joins below that limit gets a new limit 5 dB under its current signal and no
+// scan, so it can stay on a far mesh unit for hours. The periodic scan closes
+// that gap. Both use the signal limit from /config. "Off" stops both triggers;
+// the app still reconnects after a lost connection (see EV_DISCONNECTED), so
+// that path is the same with roaming on or off.
+//
+// Call this AFTER esp_wifi_start() in client mode: only that start runs
+// roam_init_app(), which first clears all settings. An earlier call returns
+// ESP_OK and is lost. A failure only means the build defaults stay active: log
+// it, never abort.
+static void apply_roaming_config(void) {
+    // hal.h stops the build if the app is on without its periodic scan.
+#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
+    struct roam_config rc;
+    esp_err_t r = roam_get_config_params(&rc);
+    // Always set by roam_init_app() (LEGACY_ROAMING=y), so false = not started
+    // yet. Writing such an all-zero copy back would turn roaming off for good.
+    if (r == ESP_OK && !rc.legacy_roam_enabled) r = ESP_ERR_INVALID_STATE;
+    if (r == ESP_OK) {
+        // config_load() does no range check. An interval of 0 from a corrupt
+        // value would scan without a pause, so keep the build default then.
+        const uint8_t weak = g_cfg.wifi_roam_weak_dbm;
+        const uint8_t secs = g_cfg.wifi_roam_interval_s;
+        rc.scan_monitor          = g_cfg.wifi_roam_enable;
+        rc.low_rssi_roam_trigger = g_cfg.wifi_roam_enable;
+        if (weak >= 50 && weak <= 90) {
+            rc.scan_rssi_threshold = (int8_t)-weak;
+            rc.low_rssi_threshold  = (int8_t)-weak;
+        }
+        if (secs >= 60 && secs <= 250) rc.scan_interval = secs;
+        const uint8_t gain = g_cfg.wifi_roam_min_gain_db;
+        if (gain >= 5 && gain <= 20) rc.scan_rssi_diff = gain;
+        r = roam_set_config_params(&rc);
+    }
+    if (r != ESP_OK) {
+        ESP_LOGW(TAG, "WiFi roaming: settings not applied: %s", esp_err_to_name(r));
+    } else if (rc.scan_monitor) {
+        ESP_LOGI(TAG, "WiFi roaming: on, search every %us at %d dBm or below, change if %u dB stronger",
+                 (unsigned)rc.scan_interval, rc.scan_rssi_threshold, (unsigned)rc.scan_rssi_diff);
+    } else {
+        ESP_LOGI(TAG, "WiFi roaming: off");
+    }
+#endif
 }
 
 // Drive the onboard SPDT RF switch to route the WiFi front-end to either the
@@ -2480,6 +2532,7 @@ void app_main(void) {
             ESP_ERROR_CHECK(esp_wifi_start());
             // STA_START event handler will call esp_wifi_connect() because
             // g_sta_connect_allowed is now true.
+            apply_roaming_config();   // V2.8.47: only works after the start
         }
 
         // Startup-only watchdog: if STA never obtains its first IP within

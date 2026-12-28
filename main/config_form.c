@@ -595,6 +595,16 @@ void config_apply_form(config_t *next, const config_t *prev, char *body,
     // setting that page does not show.
     if (!caps->has_ap_wpa3) next->ap_auth = prev->ap_auth;
 
+    // V2.8.47: same for WiFi roaming, not rendered on a board without the
+    // roaming app. The bool pre-clear above would otherwise turn a stored "on"
+    // off at the first save.
+    if (!caps->has_wifi_roaming) {
+        next->wifi_roam_enable     = prev->wifi_roam_enable;
+        next->wifi_roam_weak_dbm   = prev->wifi_roam_weak_dbm;
+        next->wifi_roam_interval_s = prev->wifi_roam_interval_s;
+        next->wifi_roam_min_gain_db = prev->wifi_roam_min_gain_db;
+    }
+
     // ftp_ps_dis is greyed out (and force-unchecked) in the UI when the
     // global wifi_ps_dis is ticked, so the form won't POST it. Preserve the
     // previously saved value rather than clobbering it to false — that way

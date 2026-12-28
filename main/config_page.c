@@ -210,6 +210,30 @@ static void sec_network(page_out_t *po, const config_page_ctx_t *c) {
                 "Disable WiFi power save (always-on radio; may reduce mesh re-keying drops) "
                 "<span class=\"r\">*</span></label></div>",
                 checked(cfg->wifi_ps_disabled));
+#if HAL_HAS_WIFI_ROAMING
+    // V2.8.47: both searches of the ESP-IDF roaming app. The three values stay
+    // editable with the box unticked: a greyed field is not POSTed.
+    page_printf(po, "<div class=\"chk\"><label><input type=\"checkbox\" name=\"roam_en\" "
+                "id=\"roam_en\" %s> "
+                "WiFi roaming: change to a stronger access point when the signal is weak "
+                "<span class=\"r\">*</span></label></div>",
+                checked(cfg->wifi_roam_enable));
+    page_printf(po, "<div class=\"cfg\">"
+                "<label>Weak signal limit in dBm, without the minus sign (50&ndash;90) <span class=\"r\">*</span>"
+                "<input type=\"number\" name=\"roam_rssi\" min=\"50\" max=\"90\" value=\"%u\"></label>"
+                "<label>Look every &hellip; seconds (60&ndash;250) <span class=\"r\">*</span>"
+                "<input type=\"number\" name=\"roam_int\" min=\"60\" max=\"250\" value=\"%u\"></label>"
+                "<label>Change only if stronger by &hellip; dB (5&ndash;20) <span class=\"r\">*</span>"
+                "<input type=\"number\" name=\"roam_diff\" min=\"5\" max=\"20\" value=\"%u\"></label>",
+                (unsigned)cfg->wifi_roam_weak_dbm, (unsigned)cfg->wifi_roam_interval_s,
+                (unsigned)cfg->wifi_roam_min_gain_db);
+    page_puts(po, "<p style=\"font-size:0.85em;color:#666;line-height:1.4\">For networks with several access "
+              "points of the same name (mesh). The node searches when its signal becomes weak, and again at "
+              "the interval while it stays weak. The dB value is for the search at the interval; when the "
+              "signal drops below the limit, any stronger access point is taken. Each search takes a few "
+              "seconds. Turn this off if there is only one access point; the node still reconnects after a "
+              "lost connection.</p></div>");
+#endif
 #if HAL_HAS_ANTENNA_SWITCH
     const char *const ant_dis = "";
     const char *const ant_chk = checked(cfg->use_external_antenna);

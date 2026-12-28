@@ -147,9 +147,14 @@ void config_log_summary(const config_t *cfg) {
              ap_auth_name(ap_auth_effective(cfg, &caps)));
     // V2.8.0: https_enable rides on this line rather than gaining one of its
     // own — every extra LOG_PACED line costs another paced syslog send.
-    LOG_PACED("  wifi:             11bg_only=%d ht20_only=%d ps_disabled=%d ext_antenna=%d https=%d",
+    // V2.8.47: roam_en is 0 on a board without the roaming app, whatever is stored.
+    LOG_PACED("  wifi:             11bg_only=%d ht20_only=%d ps_disabled=%d ext_antenna=%d https=%d "
+             "roam_en=%d roam_rssi=-%u roam_int=%us roam_diff=%u",
              cfg->wifi_11bg_only, cfg->wifi_ht20_only, cfg->wifi_ps_disabled,
-             cfg->use_external_antenna, cfg->https_enable);
+             cfg->use_external_antenna, cfg->https_enable,
+             caps.has_wifi_roaming && cfg->wifi_roam_enable,
+             (unsigned)cfg->wifi_roam_weak_dbm, (unsigned)cfg->wifi_roam_interval_s,
+             (unsigned)cfg->wifi_roam_min_gain_db);
     LOG_PACED("  madavi:           enabled=%d https=%d",
              cfg->send_madavi, cfg->madavi_https);
     LOG_PACED("  sensor.community: enabled=%d https=%d",

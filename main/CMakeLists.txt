@@ -109,6 +109,12 @@ idf_component_register(
         # `docs/en/migration-guides/release-6.x/6.0/protocols.rst:151`.
 )
 
+# V2.8.47: esp_roaming.h (roam_get/set_config_params) is a private header of
+# esp_wifi in ESP-IDF 6.0, and there is no public way to change the roaming app
+# at run time. If a later ESP-IDF moves it, main.c fails to compile.
+idf_component_get_property(esp_wifi_dir esp_wifi COMPONENT_DIR)
+target_include_directories(${COMPONENT_LIB} PRIVATE "${esp_wifi_dir}/wifi_apps/roaming_app/include")
+
 # V2.8.21: the -Wno-error=overloaded-virtual demotion that V2.6.23 added for
 # RadioLib's translation units and lorawan.cpp is gone. RadioLib 8.0.0 no
 # longer trips -Woverloaded-virtual: its first build here printed no warning

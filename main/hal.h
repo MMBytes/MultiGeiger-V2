@@ -1884,6 +1884,19 @@
 #error "hal.h: HAL_HAS_AP_WPA3 1 but CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT is off - /config ap_auth needs WPA3 on the access point"
 #endif
 
+/** @brief Search for a stronger access point while the WiFi signal is weak
+ *         (`roam_en`, `roam_rssi`, `roam_int`, `roam_diff` on /config) — V2.8.47.
+ *
+ *  Follows PSRAM because the ESP-IDF roaming app is enabled in
+ *  sdkconfig.defaults.psram. Without it the settings are not shown. */
+#define HAL_HAS_WIFI_ROAMING   HAL_HAS_PSRAM
+
+// The settings do nothing if ESP-IDF was built without the periodic scan, for
+// example from an old sdkconfig.<board> cache. CONFIG_IDF_TARGET: see above.
+#if HAL_HAS_WIFI_ROAMING && defined(CONFIG_IDF_TARGET) && !defined(CONFIG_ESP_WIFI_ROAMING_PERIODIC_SCAN_MONITOR)
+#error "hal.h: HAL_HAS_WIFI_ROAMING 1 but CONFIG_ESP_WIFI_ROAMING_PERIODIC_SCAN_MONITOR is off - delete the old sdkconfig.<board> and build again"
+#endif
+
 /** @brief Extended MQTT state JSON + HA entities (system and per-target
  *         upload stats, cpm5/cpm15) — mqtt.c / mqtt_discovery.c.
  *

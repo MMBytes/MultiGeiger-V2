@@ -33,6 +33,7 @@ typedef struct {
     bool has_lora_fem;            ///< HAL_HAS_LORA_FEM: Heltec GC1109 front end (high-power mode)
     bool has_syslog_relp;         ///< HAL_HAS_SYSLOG_RELP: syslog over RELP can be chosen (V2.8.42)
     bool has_ap_wpa3;             ///< HAL_HAS_AP_WPA3: security mode of the setup AP can be chosen (V2.8.44)
+    bool has_wifi_roaming;        ///< HAL_HAS_WIFI_ROAMING: search for a stronger access point (V2.8.47)
     uint8_t carrier_rev_fixed;    ///< HAL_REVC_CARRIER_FIXED, 0 = none: carrier stored on non-switch boards
 } config_form_caps_t;
 
@@ -121,6 +122,7 @@ static inline config_form_caps_t config_form_caps_from_hal(void) {
         .has_lora_fem          = HAL_HAS_LORA_FEM,
         .has_syslog_relp       = HAL_HAS_SYSLOG_RELP,
         .has_ap_wpa3           = HAL_HAS_AP_WPA3,
+        .has_wifi_roaming      = HAL_HAS_WIFI_ROAMING,
 #ifdef HAL_REVC_CARRIER_FIXED
         .carrier_rev_fixed     = HAL_REVC_CARRIER_FIXED,
 #else

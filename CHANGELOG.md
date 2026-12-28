@@ -9,6 +9,35 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.47 — WiFi roaming can be set on /config and is off by default
+
+For boards with PSRAM (all except the Heltec WiFi LoRa 32 V2).
+
+**If your network has several access points (mesh): after this update, tick
+"WiFi roaming" on `/config` and press "Save and restart".** Since V2.5.34, a
+simpler form of roaming was always on; this version turns it off until you tick
+the box.
+
+1. **With roaming on, a node no longer stays on a far access point for hours.**
+   In a network with several access points (mesh), a node could join a far one
+   after a router restart and stay there, although a much stronger one was
+   near. While its signal is weak, it now looks for a stronger access point
+   every 240 seconds and changes to it if it is at least 10 dB stronger.
+2. **New settings on `/config`**, in the Network section: WiFi roaming on or
+   off (default off), the signal limit (default −72 dBm), the search interval
+   (default 240 seconds) and how much stronger the other access point must be
+   (default 10 dB). The last value is for the search at the interval; when the
+   signal drops below the limit, the node changes to any stronger access point.
+   A change applies after "Save and restart". A node with a good signal does
+   not search. Each search takes a few seconds.
+3. **WiFi roaming is off by default**, because most networks have only one
+   access point. The node still reconnects after a lost connection.
+4. **Log:** the new line `WiFi roaming:` shows whether roaming is on, and if so
+   the active values. The list of settings has the new entries `roam_en`,
+   `roam_rssi`, `roam_int` and `roam_diff`.
+
+---
+
 ## V2.8.46 — MQTT client updated to esp-mqtt 1.2.0, web flasher keeps the settings
 
 For all boards. No change in how the nodes measure or upload their data, and

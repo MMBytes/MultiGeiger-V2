@@ -9,6 +9,24 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.48 — A WiFi outage no longer fills the log
+
+For all boards. No change in how the nodes measure or upload their data, and
+no change to the settings.
+
+1. **A WiFi outage no longer fills the log with the same line.** While a node
+   had no WiFi connection, the line `wifi:Haven't to connect to a suitable AP
+   now!` appeared once or twice per second and pushed older, more useful lines
+   out of the log. The node caused it by asking the WiFi driver for the
+   connection state all the time. It now asks only while it is connected.
+2. **The log shows the free PSRAM** (all boards except the Heltec WiFi LoRa 32
+   V2, which has none). The line `diag: free heap` now ends with
+   `PSRAM free=… largest=… min=…`: free now, largest free block and lowest
+   value since the start. Until now it showed only the internal memory and the
+   total of both. The other values in the line are unchanged.
+
+---
+
 ## V2.8.47 — WiFi roaming can be set on /config and is off by default
 
 For boards with PSRAM (all except the Heltec WiFi LoRa 32 V2).

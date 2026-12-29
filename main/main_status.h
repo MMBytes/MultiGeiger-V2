@@ -20,6 +20,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "esp_wifi_types_generic.h"   // wifi_ap_record_t (an unnamed struct: no forward declaration)
+
 typedef struct {
     uint32_t cycles;          // total completed TX cycles since boot
     uint32_t last_dt_ms;      // wall-clock duration of the last cycle
@@ -148,6 +150,21 @@ void main_ota_end(void);
 
 /** @brief Read the V2.4.24 OTA-in-progress flag. */
 bool main_ota_in_progress(void);
+
+/** @brief Read the record (RSSI, BSSID, channel, ...) of the connected AP.
+ *
+ *  Use it instead of a bare esp_wifi_sta_get_ap_info(): the driver logs a
+ *  warning on every such call while not associated. Safe from any task.
+ *  @param ap  receives the record; use it only if the call returns true
+ *  @return    true while the WiFi station is associated with an AP
+ */
+bool main_sta_ap_info(wifi_ap_record_t *ap);
+
+/** @brief main_sta_ap_info() without the record: the "is WiFi up" test.
+ *
+ *  Says nothing about an IP address. Cheap enough to poll.
+ */
+bool main_wifi_up(void);
 
 /** @brief True if the given upload target is enabled in /config.
  *

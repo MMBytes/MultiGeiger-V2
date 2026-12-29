@@ -30,7 +30,7 @@
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
+#include "esp_wifi_types_generic.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -691,7 +691,7 @@ void mqtt_publish_state(const main_status_t *st,
     // wifi/netif drivers). IP is emitted as a string for HA-readability.
     {
         wifi_ap_record_t ap;
-        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        if (main_sta_ap_info(&ap)) {
             APPEND(",\"rssi\":%d", (int)ap.rssi);
         }
         esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");

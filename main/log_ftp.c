@@ -226,8 +226,7 @@ void log_ftp_note_psa_refreshed(void) {
 // the due upload went at 11:46:58.18, GOT_IP came at 11:46:59.15, the connect
 // failed and armed the retries. Before DHCP the address is 0.0.0.0.
 static bool wifi_up_ftp(void) {
-    wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+    if (!main_wifi_up()) return false;
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_ip_info_t ip;
     return sta && esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr != 0;

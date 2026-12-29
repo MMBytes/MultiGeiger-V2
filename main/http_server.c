@@ -141,7 +141,7 @@ static void peer_ipstr(httpd_req_t *req, char *out, size_t outsz) {
  */
 static const char *wifi_rssi_str(char *buf, size_t n) {
     wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+    if (main_sta_ap_info(&ap)) {
         snprintf(buf, n, "WiFi rssi=%ddBm", ap.rssi);
     } else {
         snprintf(buf, n, "WiFi not connected");
@@ -560,7 +560,7 @@ static void format_net_info(char *out, size_t sz) {
 
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     wifi_ap_record_t ap;
-    bool sta_up = (sta != NULL) && (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    bool sta_up = (sta != NULL) && main_sta_ap_info(&ap);
 
     // ap_name is a user-editable config field, so escape it once for whichever
     // Network branch renders below — same treatment as the joined SSID
@@ -3003,7 +3003,7 @@ static void log_send_failure(httpd_req_t *req, const char *ipstr, size_t sent,
     // ONE read of the STA state for both the reason and the RSSI, so a
     // reconnect in between cannot make the line contradict itself.
     wifi_ap_record_t ap;
-    const bool sta_up       = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    const bool sta_up       = main_sta_ap_info(&ap);
     const bool wifi_dropped = sta_at_start && !sta_up;   // see the comment block
     char wifi[24];
     if (sta_up) {
@@ -3094,8 +3094,7 @@ static esp_err_t log_get(httpd_req_t *req) {
     const int64_t t0_us   = esp_timer_get_time();
     char ipstr[48];                        // for the failure line: after a reset
     peer_ipstr(req, ipstr, sizeof(ipstr)); // the socket no longer knows its peer
-    wifi_ap_record_t ap0;                  // ...and only a STA that was up can "go down"
-    const bool sta_at_start = (esp_wifi_sta_get_ap_info(&ap0) == ESP_OK);
+    const bool sta_at_start = main_wifi_up();   // ...and only a STA that was up can "go down"
     size_t done = 0;                       // body bytes delivered so far (all segments)
     for (int i = 0; i < 3; i++) {
         size_t sent = 0;

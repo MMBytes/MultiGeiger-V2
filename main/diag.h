@@ -51,7 +51,8 @@ void diag_log_heap(const char *where);
 
 /** @brief Log one combined line: free/min_free/max_alloc PSRAM-dominated
  *  heap summary + the INTERNAL/DMA capability split (diag_log_heap()'s
- *  fields), all in a single ESP_LOGI call.
+ *  fields), all in a single ESP_LOGI call. Boards with PSRAM append its
+ *  free/largest/min at the end of the line.
  *
  *  V2.6.21 standalone SD-logging: tx_run() (transmission.c) has logged the
  *  same information as two separate lines once per networked TX cycle since

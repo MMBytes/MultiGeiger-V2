@@ -10,13 +10,12 @@
 #include "diag.h"               // V2.4.32: diag_log_heap (per-cycle net-RAM split)
 #include "syslog.h"             // V2.5.29: syslog_get_stats (per-cycle UDP drop report)
 #include "fuel_gauge.h"         // V2.6.6: MAX17048 battery fuel gauge (FeatherS3-D)
-#include "main_status.h"        // V2.5.18: main_request_restart (heap-guard reboot)
+#include "main_status.h"        // V2.5.18: main_request_restart (heap-guard reboot); main_wifi_up()
 #include "ntp.h"                // V2.6.2: ntp_uptime_s() for NTP-accurate uptime in heap-guard log
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -241,11 +240,6 @@ static int do_request(const char *url, esp_http_client_method_t method,
     return status;
 }
 
-static bool wifi_up(void) {
-    wifi_ap_record_t ap;
-    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
-}
-
 static void tx_run(const tx_context_t *c);
 static bool tx_round_has_targets(const tx_context_t *c);
 
@@ -371,7 +365,7 @@ static int post_with_retry(esp_http_client_handle_t client,
                            const char *target, const char *label,
                            const char *x_pin, const char *body) {
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         int rc = do_request_on_client(client, x_pin, body);
         if (rc > 0 && rc != 408 && rc < 500) return rc;
         ESP_LOGW(TAG, "%s[%s] rc=%d (retry %d/%d)",
@@ -847,7 +841,7 @@ static int send_radmon(const tx_context_t *c) {
              base, user_enc, pw_enc, (unsigned long)c->cpm);
 
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         char buf[RESP_BUF_SIZE];
         resp_ctx_t resp = { .buf = buf, .cap = sizeof(buf), .len = 0 };
         buf[0] = 0;
@@ -894,7 +888,7 @@ static int send_gmc(const tx_context_t *c) {
              (unsigned long)c->cpm, (unsigned long)c->cpm5, (double)usv);
 
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         char buf[RESP_BUF_SIZE];
         resp_ctx_t resp = { .buf = buf, .cap = sizeof(buf), .len = 0 };
         buf[0] = 0;
@@ -948,7 +942,7 @@ static int send_thingspeak(const tx_context_t *c) {
     }
 
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         char buf[RESP_BUF_SIZE];
         resp_ctx_t resp = { .buf = buf, .cap = sizeof(buf), .len = 0 };
         buf[0] = 0;
@@ -1011,7 +1005,7 @@ static int send_thingspeak_pm(const tx_context_t *c) {
     }
 
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         char buf[RESP_BUF_SIZE];
         resp_ctx_t resp = { .buf = buf, .cap = sizeof(buf), .len = 0 };
         buf[0] = 0;
@@ -1235,7 +1229,7 @@ static int send_osm_to(const tx_context_t *c, const char *label, const char *hos
     const int64_t t0 = esp_timer_get_time();
     int attempts = 0;
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         attempts = i + 1;
         // Inline init+perform+cleanup so we can attach the optional auth
         // header. Mirrors do_request() but with one extra set_header call.
@@ -1341,7 +1335,7 @@ static int send_aqi(const tx_context_t *c) {
     build_luftdaten_body(c, body, sizeof(body), true);
 
     for (int i = 0; i < HTTP_MAX_RETRIES; i++) {
-        if (!wifi_up()) return -2;
+        if (!main_wifi_up()) return -2;
         int rc = do_request(url, HTTP_METHOD_POST,
                             "application/json; charset=UTF-8",
                             c->chip_id, NULL, body, NULL, c->aqi.use_insecure);

@@ -146,6 +146,23 @@ bool main_ota_in_progress(void) {
     return __atomic_load_n(&g_ota_in_progress, __ATOMIC_SEQ_CST);
 }
 
+// Station associated with an AP. Written on the event loop task (STA_CONNECTED /
+// STA_DISCONNECTED), read by main_sta_ap_info() on any task.
+static bool g_sta_associated = false;
+
+// While not associated, the driver logs a warning on each
+// esp_wifi_sta_get_ap_info() call, which filled the log during a long WiFi
+// outage, so it is only asked while associated.
+bool main_sta_ap_info(wifi_ap_record_t *ap) {
+    return __atomic_load_n(&g_sta_associated, __ATOMIC_SEQ_CST) &&
+           esp_wifi_sta_get_ap_info(ap) == ESP_OK;
+}
+
+bool main_wifi_up(void) {
+    wifi_ap_record_t ap;
+    return main_sta_ap_info(&ap);
+}
+
 // --- Soak diagnostics (carried over) ---
 // t_attempt_start_us is written by mark_attempt() from BOTH the main task
 // (retry/roaming-safety-net paths) and the WiFi event task (STA_START), then
@@ -544,6 +561,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         break;
     case WIFI_EVENT_STA_CONNECTED: {
         wifi_event_sta_connected_t *e = (wifi_event_sta_connected_t *)data;
+        __atomic_store_n(&g_sta_associated, true, __ATOMIC_SEQ_CST);
         t_sta_connected_us = esp_timer_get_time();
         portENTER_CRITICAL(&t_attempt_start_mux);
         int64_t attempt_start_us = t_attempt_start_us;
@@ -557,6 +575,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     }
     case WIFI_EVENT_STA_DISCONNECTED: {
         wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *)data;
+        __atomic_store_n(&g_sta_associated, false, __ATOMIC_SEQ_CST);
         n_disconnects++;
         ESP_LOGW(TAG, "STA_DISCONNECTED #%" PRIu32 ": reason=%d",
                  n_disconnects, e->reason);
@@ -599,11 +618,6 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
     xEventGroupSetBits(s_events, EV_GOT_IP);
 }
 
-static bool wifi_up(void) {
-    wifi_ap_record_t ap;
-    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
-}
-
 static void build_tx_context(tx_context_t *ctx,
                              uint32_t dt_ms, uint32_t counts, uint32_t hv_pulses,
                              uint32_t min_us, uint32_t max_us,
@@ -640,8 +654,10 @@ static void build_tx_context(tx_context_t *ctx,
     ctx->noise_valid  = noise_valid;
     if (noise_valid && noise) ctx->noise = *noise;
 
+    // Read again instead of reusing the CYCLE line's value: WiFi can come up during
+    // the sensor reads in between, and the upload would then carry -127.
     wifi_ap_record_t ap_rec = { 0 };
-    ctx->rssi = (esp_wifi_sta_get_ap_info(&ap_rec) == ESP_OK) ? ap_rec.rssi : -127;
+    ctx->rssi = main_sta_ap_info(&ap_rec) ? ap_rec.rssi : -127;
 
     ctx->bme_valid            = bme_valid;
     ctx->bme_temperature_c    = bme_t;
@@ -1021,8 +1037,8 @@ static void do_tx_cycle(void) {
     float cps = (dt_ms > 0) ? (counts * 1000.0f / dt_ms) : 0.0f;
     float usvph = cps * tube_cps_to_usvph(g_cfg.tube_type);
     uint32_t cpm = (dt_ms > 0) ? (uint32_t)(((uint64_t)counts * 60000ULL) / dt_ms) : 0;
-    wifi_ap_record_t ap_rec = { 0 };
-    int rssi = (esp_wifi_sta_get_ap_info(&ap_rec) == ESP_OK) ? ap_rec.rssi : -127;
+    wifi_ap_record_t ap_rec = { 0 };   // stays zero without an AP (BSSID + ch below)
+    int rssi = main_sta_ap_info(&ap_rec) ? ap_rec.rssi : -127;
 
     // Two CYCLE log line shapes — the long one (Geiger active) carries radiation
     // metrics, the short one (tube disabled) keeps just dt + rssi so logs stay
@@ -1518,7 +1534,7 @@ static void do_tx_cycle(void) {
     // the payload carries counts + dt, so CPM is derived server-side whatever
     // the interval (spec §5).
     //
-    // Placed ahead of the wifi_up()/NTP early-returns deliberately: LoRaWAN
+    // Placed ahead of the main_wifi_up()/NTP early-returns deliberately: LoRaWAN
     // is the standalone-deployment uplink (spec §0) — it must fire with WiFi
     // down and with no NTP sync (the payload carries counts+dt, no wall
     // time). Only the WiFi TX pipeline below is gated on connectivity. (The
@@ -1546,7 +1562,7 @@ static void do_tx_cycle(void) {
     // bench). Suffix is compile-gated on HAL_HAS_LORAWAN so a non-radio
     // board with a stray lorawan_enabled=true NVS byte can't claim an
     // uplink path it doesn't have.
-    if (!wifi_up()) {
+    if (!main_wifi_up()) {
         ESP_LOGW(TAG, "skipping WiFi TX: WiFi down%s",
                  (HAL_HAS_LORAWAN && g_cfg.lorawan_enabled) ? " (LoRaWAN uplink unaffected)" : "");
         // Still trigger the next DNMS window so we don't lose the cycle's
@@ -2301,7 +2317,7 @@ void app_main(void) {
         // on the Heltec V2). The GOT_IP block above still kicks at once on a
         // re-association.
         if (mqtt_is_initialized() && !main_services_suspended() &&
-            n_got_ip > 0 && wifi_up() && !log_ftp_imminent()
+            n_got_ip > 0 && main_wifi_up() && !log_ftp_imminent()
 #if !HAL_HAS_PSRAM
             && tx_is_idle()
 #endif
@@ -2361,7 +2377,7 @@ void app_main(void) {
                 // values, b/g/n/lr/a/ac/ax/wps/ftmr/ftmi are the ap_record's
                 // capability bitfields.
                 wifi_ap_record_t ap = { 0 };
-                if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                if (main_sta_ap_info(&ap)) {
                     wifi_phy_mode_t phymode = 0;
                     esp_wifi_sta_get_negotiated_phymode(&phymode);
                     uint16_t aid = 0;
@@ -2643,7 +2659,7 @@ void app_main(void) {
         // The 24h safety-net ARP (for sensors that go days without a
         // reconnect) is piggy-backed on the PSA crypto refresh in
         // log_ftp.c — same TX-idle gate, no extra timer.
-        if (s_arp_after_reconnect_pending && wifi_up() && tx_is_idle()) {
+        if (s_arp_after_reconnect_pending && main_wifi_up() && tx_is_idle()) {
             net_arp_send_gratuitous();
             s_arp_after_reconnect_pending = false;
         }

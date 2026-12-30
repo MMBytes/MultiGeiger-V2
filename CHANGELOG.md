@@ -9,6 +9,35 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.49 — Short summaries in the log during a WiFi outage
+
+For all boards. No change in how the nodes measure or upload their data, and
+no change to the settings.
+
+1. **During a WiFi outage the log shows one summary per minute instead of
+   every failed attempt.** A node without WiFi tries to connect every few
+   seconds, and each attempt wrote two lines to the log. Now the first three
+   disconnects of an outage are logged as before, and later ones only if they
+   have a reason code that is new in this outage. All others are counted, and
+   about once a minute a line shows the total and the reasons, for example
+   `WiFi still down: 5 min, 91 disconnects (201: 85, 2: 3, 200: 2, 4: 1)`.
+2. **The log shows how long an outage lasted.** When the node has an IP address
+   again, it writes for example `WiFi back after 9.9 min, 153 disconnects (…)`.
+3. The lines `reconnect owned by roaming app` and `retry connect` appear once
+   per outage. The number in `STA_DISCONNECTED #…` still counts every
+   disconnect, so it can jump from one line to the next.
+4. **The 5-minute reconnect timer no longer runs or stops at the wrong time**
+   (boards with PSRAM). It makes the node connect again if the normal reconnect
+   does not work. If the WiFi dropped and came back while the node was busy, for
+   example with an FTP upload, the timer could keep running although the node
+   was online. The node then logged `roaming app did not reconnect` and tried to
+   connect again every 5 minutes. And an IP address that arrived just after the
+   connection was lost stopped the timer although the node was offline. Such an
+   address is now ignored, with the line `GOT_IP ignored: the WiFi connection is
+   already gone again`. Neither case has been seen on a node in normal use.
+
+---
+
 ## V2.8.48 — A WiFi outage no longer fills the log
 
 For all boards. No change in how the nodes measure or upload their data, and

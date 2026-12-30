@@ -67,6 +67,7 @@
 #include "relp_proto.h"       // V2.8.42: RELP frames and replies
 #include "relp_batch.h"       // V2.8.42: ring bytes -> one RELP batch
 #include "relp_session.h"     // V2.8.42: RELP session, backoff, drain
+#include "wifi_outage.h"      // V2.8.49: what to log during a WiFi outage
 
 static int g_failures = 0;
 
@@ -1055,6 +1056,147 @@ static int test_ftp_due_rule(void) {
     const uint32_t last = 0u - h;
     EXPECT_TRUE(ftp_due_rebase(last + 60u * 60000u, 60u, 120u) == last + 2u * h);
     EXPECT_TRUE(!ftp_due_reached(last + 90u * 60000u, ftp_due_rebase(last + h, 60u, 120u)));
+    return 1;
+}
+
+// --- wifi_outage.h (V2.8.49) -------------------------------------------------
+
+// A real 9.9 min outage of a node on a weak link: ms since the previous
+// disconnect and its reason code. It holds an association without an IP address
+// (the 104 s step) and one failed key handshake (15).
+static const struct { uint32_t step_ms; uint8_t reason; } k_real_outage[] = {
+    {0,200},{2411,201},{2413,201},{2413,201},{2412,201},{2414,201},{2412,201},{2413,201},
+    {2413,201},{2413,201},{8788,2},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},
+    {2412,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},
+    {2413,201},{2412,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{2412,201},
+    {2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{6670,2},{3915,4},{2413,201},
+    {2413,201},{104087,200},{2413,201},{2412,201},{2413,201},{2413,201},{2413,201},{2412,201},
+    {2413,201},{2414,201},{2414,201},{2413,201},{2413,201},{2413,201},{2413,201},{2412,201},
+    {2413,201},{2413,201},{2413,201},{2413,201},{2412,201},{2413,201},{2413,201},{2413,201},
+    {2413,201},{2413,201},{2413,201},{2413,201},{2412,201},{2413,201},{2413,201},{2413,201},
+    {2413,201},{2412,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{2412,201},
+    {2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{2412,201},{2413,201},
+    {2413,201},{2413,201},{6417,2},{6674,2},{2413,201},{2412,201},{2413,201},{2413,201},
+    {4918,2},{2412,201},{2413,201},{2413,201},{2413,201},{2413,201},{2413,201},{7991,15},
+    {6673,2},{2413,201},{2413,201},{2413,201},{2412,201},{2413,201},{2413,201},{2413,201},
+    {2413,201},{6672,2},{2413,201},{2413,201},{2413,201},{2413,201},{2412,201},{2413,201},
+    {2412,201},{2413,201},{2413,201},{2413,201},{6676,2},{2413,201},{4921,2},{6669,2},
+    {2413,201},{2412,201},{2413,201},{2413,201},{2413,201},{6680,2},{6672,2},{2413,201},
+    {2413,201},{2413,201},{2412,201},{6670,2},{2413,201},{2413,201},{2412,201},{6672,2},
+    {2413,201},{2413,201},{6673,2},{2413,201},{6671,2},{2413,201},{2412,201},{2413,201},
+    {6672,2},
+};
+
+// Replay of that outage: which disconnects are logged, and the summary lines.
+static int test_wifi_outage_real_replay(void) {
+    static const uint32_t k_detail[] = {1, 2, 3, 11, 39, 104};
+    static const char *const k_summary[] = {
+        "WiFi still down: 1 min, 24 disconnects (201: 22, 200: 1, 2: 1)",
+        "WiFi still down: 3 min, 42 disconnects (201: 37, 200: 2, 2: 2, 4: 1)",
+        "WiFi still down: 4 min, 67 disconnects (201: 62, 200: 2, 2: 2, 4: 1)",
+        "WiFi still down: 5 min, 91 disconnects (201: 85, 2: 3, 200: 2, 4: 1)",
+        "WiFi still down: 6 min, 109 disconnects (201: 99, 2: 6, 200: 2, 4: 1, 15: 1)",
+        "WiFi still down: 7 min, 128 disconnects (201: 114, 2: 10, 200: 2, 4: 1, 15: 1)",
+        "WiFi still down: 8 min, 146 disconnects (201: 128, 2: 14, 200: 2, 4: 1, 15: 1)",
+    };
+    const size_t n_detail  = sizeof k_detail / sizeof k_detail[0];
+    const size_t n_summary = sizeof k_summary / sizeof k_summary[0];
+    const size_t n_all     = sizeof k_real_outage / sizeof k_real_outage[0];
+    wifi_outage_t o = {0};
+    char line[WIFI_OUTAGE_LINE_MAX];
+    int64_t now = 7200 * 1000000LL;   // two hours after boot
+    size_t d = 0, s = 0;
+    for (size_t i = 0; i < n_all; i++) {
+        now += k_real_outage[i].step_ms * 1000LL;
+        const wifi_outage_log_t log = wifi_outage_disconnect(&o, now, k_real_outage[i].reason);
+        if (log.detail) {
+            EXPECT_TRUE(d < n_detail);
+            EXPECT_INT(i + 1, k_detail[d]);
+            d++;
+        }
+        if (log.summary) {
+            EXPECT_TRUE(s < n_summary);
+            wifi_outage_line(&o, now, line, sizeof line);
+            EXPECT_STREQ(line, k_summary[s]);
+            s++;
+        }
+    }
+    EXPECT_INT(d, n_detail);
+    EXPECT_INT(s, n_summary);
+    now += 48863 * 1000LL;            // last disconnect to GOT_IP
+    EXPECT_TRUE(wifi_outage_end(&o));
+    wifi_outage_line(&o, now, line, sizeof line);
+    EXPECT_STREQ(line, "WiFi back after 9.9 min, 153 disconnects "
+                       "(201: 132, 2: 17, 200: 2, 4: 1, 15: 1)");
+    return 1;
+}
+
+// Start and end of outages: GOT_IP without an outage, and a second outage that
+// must not inherit anything from the first.
+static int test_wifi_outage_start_and_end(void) {
+    wifi_outage_t o = {0};
+    char line[WIFI_OUTAGE_LINE_MAX];
+    EXPECT_TRUE(!wifi_outage_end(&o));          // first GOT_IP after boot
+    EXPECT_INT(o.number, 0);
+
+    int64_t now = 5 * 1000000LL;
+    EXPECT_TRUE(wifi_outage_disconnect(&o, now, 200).detail);
+    EXPECT_INT(o.number, 1);
+    // Exactly 60 s after the start: the first summary, 1 us earlier not yet.
+    EXPECT_TRUE(!wifi_outage_disconnect(&o, now + WIFI_OUTAGE_SUMMARY_US - 1, 200).summary);
+    EXPECT_TRUE(wifi_outage_disconnect(&o, now + WIFI_OUTAGE_SUMMARY_US, 200).summary);
+    EXPECT_TRUE(!wifi_outage_disconnect(&o, now + WIFI_OUTAGE_SUMMARY_US + 1, 200).detail);
+    EXPECT_TRUE(wifi_outage_disconnect(&o, now + WIFI_OUTAGE_SUMMARY_US + 2, 15).detail);
+    EXPECT_TRUE(wifi_outage_end(&o));
+    EXPECT_TRUE(!wifi_outage_end(&o));          // DHCP renewed the address
+
+    now += 3600 * 1000000LL;
+    const wifi_outage_log_t log = wifi_outage_disconnect(&o, now, 200);
+    EXPECT_TRUE(log.detail && !log.summary);    // the first three are logged again
+    EXPECT_INT(o.number, 2);
+    EXPECT_TRUE(wifi_outage_end(&o));
+    wifi_outage_line(&o, now + 24 * 1000000LL, line, sizeof line);
+    EXPECT_STREQ(line, "WiFi back after 24 s, 1 disconnect (200: 1)");
+    // Seconds up to just below a minute, then minutes.
+    wifi_outage_line(&o, now + 60 * 1000000LL - 1, line, sizeof line);
+    EXPECT_STREQ(line, "WiFi back after 59 s, 1 disconnect (200: 1)");
+    wifi_outage_line(&o, now + 60 * 1000000LL, line, sizeof line);
+    EXPECT_STREQ(line, "WiFi back after 1.0 min, 1 disconnect (200: 1)");
+
+    // A code known from an earlier outage is new again, also after the first three.
+    now += 3600 * 1000000LL;
+    for (int i = 0; i < 4; i++) wifi_outage_disconnect(&o, now, 200);
+    EXPECT_TRUE(wifi_outage_disconnect(&o, now, 15).detail);
+    EXPECT_TRUE(!wifi_outage_disconnect(&o, now, 15).detail);
+    return 1;
+}
+
+// More reason codes than the table holds, and the longest possible line.
+static int test_wifi_outage_table_full_and_line_max(void) {
+    wifi_outage_t o = {0};
+    char line[WIFI_OUTAGE_LINE_MAX];
+    for (unsigned r = 0; r < WIFI_OUTAGE_REASONS_MAX; r++) {
+        EXPECT_TRUE(wifi_outage_disconnect(&o, 0, (uint8_t)(248u + r)).detail);
+    }
+    // A ninth code: counted as "other", no line of its own, neither time.
+    EXPECT_TRUE(!wifi_outage_disconnect(&o, 0, 1).detail);
+    EXPECT_TRUE(!wifi_outage_disconnect(&o, 0, 1).detail);
+    wifi_outage_line(&o, 0, line, sizeof line);
+    EXPECT_STREQ(line, "WiFi still down: 0 min, 10 disconnects (248: 1, 249: 1, 250: 1, "
+                       "251: 1, 252: 1, 253: 1, 254: 1, 255: 1, other: 2)");
+    // Longest line: 10-digit counts everywhere (8 x 10^9 wraps the total, which
+    // only matters for its digits) and the longest time.
+    for (unsigned i = 0; i < WIFI_OUTAGE_REASONS_MAX; i++) o.count[i] = 4000000000u;
+    o.disconnects = 3000000000u;
+    EXPECT_TRUE(wifi_outage_end(&o));
+    wifi_outage_line(&o, 4294967295LL * 6000000LL, line, sizeof line);
+    EXPECT_TRUE(strlen(line) < sizeof line - 1u);
+    EXPECT_TRUE(line[strlen(line) - 1] == ')');
+    EXPECT_TRUE(strstr(line, ", other: ") != NULL);
+    // A small buffer truncates and stays terminated.
+    char small[16];
+    wifi_outage_line(&o, 0, small, sizeof small);
+    EXPECT_STREQ(small, "WiFi back after");
     return 1;
 }
 
@@ -7004,6 +7146,9 @@ int main(int argc, char **argv) {
     RUN(test_radio_turn_rule);
     RUN(test_ftp_due_rule);
     RUN(test_mqtt_wait_rule);
+    RUN(test_wifi_outage_real_replay);
+    RUN(test_wifi_outage_start_and_end);
+    RUN(test_wifi_outage_table_full_and_line_max);
     RUN(test_osm_may_retry);
     RUN(test_tx_rc_classification);
 

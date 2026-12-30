@@ -71,6 +71,7 @@
 #include "task_prio.h"   // V2.8.34: TASK_PRIO_MAIN
 #include "util.h"
 #include "version.h"
+#include "wifi_outage.h"   // V2.8.49: what to log during a WiFi outage
 
 static const char *TAG = "v2_main";
 
@@ -147,7 +148,8 @@ bool main_ota_in_progress(void) {
 }
 
 // Station associated with an AP. Written on the event loop task (STA_CONNECTED /
-// STA_DISCONNECTED), read by main_sta_ap_info() on any task.
+// STA_DISCONNECTED), read there by on_ip_event() to spot a late GOT_IP, and by
+// main_sta_ap_info() on any task.
 static bool g_sta_associated = false;
 
 // While not associated, the driver logs a warning on each
@@ -185,6 +187,11 @@ static uint32_t n_attempts = 0, n_connects = 0, n_got_ip = 0;
 // Xtensa a uint64_t store is two instructions (torn-read hazard). Wraps after
 // 4.3 billion disconnects (~136 years at 1/s) — sufficient for display use.
 static uint32_t n_disconnects = 0;
+// V2.8.49: which WiFi outage lines to log. Written only within on_wifi_event/
+// on_ip_event (one event-loop task); the main task reads only .active (is the
+// outage still going on?) and the 32-bit .number (log its own retry line once
+// per outage).
+static wifi_outage_t s_wifi_outage;
 static float    last_dhcp_s = 0.0f, last_assoc_s = 0.0f;
 
 // V2.4.19: set in the main loop when EV_GOT_IP fires; cleared after the
@@ -577,8 +584,19 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *)data;
         __atomic_store_n(&g_sta_associated, false, __ATOMIC_SEQ_CST);
         n_disconnects++;
-        ESP_LOGW(TAG, "STA_DISCONNECTED #%" PRIu32 ": reason=%d",
-                 n_disconnects, e->reason);
+        // V2.8.49: every attempt is counted, but only some get a line of their
+        // own (see wifi_outage.h).
+        const int64_t now = esp_timer_get_time();
+        const wifi_outage_log_t log = wifi_outage_disconnect(&s_wifi_outage, now, e->reason);
+        if (log.detail) {
+            ESP_LOGW(TAG, "STA_DISCONNECTED #%" PRIu32 ": reason=%d",
+                     n_disconnects, e->reason);
+        }
+        if (log.summary) {
+            char line[WIFI_OUTAGE_LINE_MAX];
+            wifi_outage_line(&s_wifi_outage, now, line, sizeof line);
+            ESP_LOGW(TAG, "%s", line);
+        }
         display_set_status(DSP_STATUS_WIFI, DSP_WIFI_ERROR);
         xEventGroupSetBits(s_events, EV_DISCONNECTED);
         break;
@@ -601,6 +619,13 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 
 static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base != IP_EVENT || id != IP_EVENT_STA_GOT_IP) return;
+    // V2.8.49: lwIP posts this from its own task, so an address obtained at the
+    // moment the link drops can arrive after the disconnect. Taking it for a
+    // reconnect would end the outage and cancel the retry in the main loop.
+    if (!__atomic_load_n(&g_sta_associated, __ATOMIC_SEQ_CST)) {
+        ESP_LOGW(TAG, "GOT_IP ignored: the WiFi connection is already gone again");
+        return;
+    }
     ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
     int64_t now = esp_timer_get_time();
     last_dhcp_s = (now - t_sta_connected_us) / 1e6f;
@@ -614,6 +639,11 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
              IP2STR(&e->ip_info.gw),
              IP2STR(&d1.ip.u_addr.ip4), IP2STR(&d2.ip.u_addr.ip4),
              last_dhcp_s);
+    if (wifi_outage_end(&s_wifi_outage)) {
+        char line[WIFI_OUTAGE_LINE_MAX];
+        wifi_outage_line(&s_wifi_outage, now, line, sizeof line);
+        ESP_LOGI(TAG, "%s", line);
+    }
     display_set_status(DSP_STATUS_WIFI, DSP_WIFI_CONNECTED);
     xEventGroupSetBits(s_events, EV_GOT_IP);
 }
@@ -2183,10 +2213,23 @@ void app_main(void) {
             t_roam_defer_us = 0;   // back online — disarm the reconnect safety-net
 #endif
         }
-        if (bits & EV_DISCONNECTED) {
+        // V2.8.49: only while the outage lasts. If this task was busy (FTP
+        // upload, MQTT stop) during a short one, both bits arrive together, and
+        // the code below would re-arm the safety-net on a node that is back
+        // online. The event task writes .active before it sets the bit, so a
+        // new disconnect after this check wakes the next pass.
+        if ((bits & EV_DISCONNECTED) &&
+            __atomic_load_n(&s_wifi_outage.active, __ATOMIC_RELAXED)) {
             if (!g_sta_connect_allowed) {
                 continue;
             }
+            // V2.8.49: log the retry once per outage, not once per attempt.
+            // Compared by outage number, because this task can sleep through a
+            // whole short outage (FTP upload) and wake up in the next one.
+            static uint32_t s_retry_logged_outage = 0;
+            const uint32_t outage = __atomic_load_n(&s_wifi_outage.number, __ATOMIC_RELAXED);
+            const bool log_retry = outage != s_retry_logged_outage;
+            s_retry_logged_outage = outage;
 #if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
             // V2.5.34: on PSRAM boards the ESP-IDF roaming app owns reconnection —
             // BUT only ONCE we've associated at least once. Its disconnect hook
@@ -2206,8 +2249,10 @@ void app_main(void) {
             if (n_connects > 0) {
                 mark_attempt();
                 if (t_roam_defer_us == 0) t_roam_defer_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "disconnected — reconnect owned by roaming app (attempt #%" PRIu32 ")",
-                         n_attempts);
+                if (log_retry) {
+                    ESP_LOGI(TAG, "disconnected — reconnect owned by roaming app (attempt #%" PRIu32 ")",
+                             n_attempts);
+                }
                 continue;
             }
 #endif
@@ -2222,11 +2267,14 @@ void app_main(void) {
             // regardless), but logging it as a fresh "retry connect" attempt was
             // misleading. Log what actually happened instead.
             esp_err_t connect_err = esp_wifi_connect();
-            if (connect_err == ESP_ERR_WIFI_CONN) {
-                ESP_LOGI(TAG, "retry connect (attempt #%" PRIu32 "): driver already reconnecting, skipped",
-                         n_attempts);
-            } else {
-                ESP_LOGI(TAG, "retry connect (attempt #%" PRIu32 ")", n_attempts);
+            // V2.8.49: only for the first attempt of an outage.
+            if (log_retry) {
+                if (connect_err == ESP_ERR_WIFI_CONN) {
+                    ESP_LOGI(TAG, "retry connect (attempt #%" PRIu32 "): driver already reconnecting, skipped",
+                             n_attempts);
+                } else {
+                    ESP_LOGI(TAG, "retry connect (attempt #%" PRIu32 ")", n_attempts);
+                }
             }
             continue;
         }

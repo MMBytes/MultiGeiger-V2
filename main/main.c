@@ -148,8 +148,8 @@ bool main_ota_in_progress(void) {
 }
 
 // Station associated with an AP. Written on the event loop task (STA_CONNECTED /
-// STA_DISCONNECTED), read there by on_ip_event() to spot a late GOT_IP, and by
-// main_sta_ap_info() on any task.
+// STA_DISCONNECTED), read there by on_ip_event() to spot a late GOT_IP, by
+// main_sta_ap_info() on any task, and by the reconnect backup in the main loop.
 static bool g_sta_associated = false;
 
 // While not associated, the driver logs a warning on each
@@ -167,7 +167,7 @@ bool main_wifi_up(void) {
 
 // --- Soak diagnostics (carried over) ---
 // t_attempt_start_us is written by mark_attempt() from BOTH the main task
-// (retry/roaming-safety-net paths) and the WiFi event task (STA_START), then
+// (retry/reconnect-backup paths) and the WiFi event task (STA_START), then
 // read back on the event task in on_wifi_event to compute last_assoc_s — a
 // genuine cross-task int64_t (two-instruction store on 32-bit Xtensa, torn-
 // read hazard). Guarded with its own spinlock rather than demoted to 32-bit
@@ -192,6 +192,11 @@ static uint32_t n_disconnects = 0;
 // outage still going on?) and the 32-bit .number (log its own retry line once
 // per outage).
 static wifi_outage_t s_wifi_outage;
+#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
+// V2.8.50: uptime in ms of the last disconnect or of our own forced connect
+// (see wifi_reconnect_stalled()). 32 bit, so another task never reads half of it.
+static uint32_t s_last_wifi_attempt_ms = 0;
+#endif
 static float    last_dhcp_s = 0.0f, last_assoc_s = 0.0f;
 
 // V2.4.19: set in the main loop when EV_GOT_IP fires; cleared after the
@@ -341,17 +346,6 @@ bool main_target_enabled(int target_id) {
 // session, and holding it defers the STA switch / telemetry.
 #define AP_CLIENT_GRACE_US     (5 * 1000000LL)
 #define STA_STARTUP_TIMEOUT_US (600 * 1000000LL)   // 10 min
-#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
-// V2.5.34 safety-net (PSRAM/roaming builds only): post-association we delegate
-// reconnects to the experimental roaming app. If it ever stalls, force our own
-// esp_wifi_connect() after this long with no IP. Deliberately long (minutes,
-// not seconds) so the app is left to fully own ordinary roams/reconnects —
-// a router reboot can keep it retrying for 1-2 min before it succeeds on its
-// own (observed 2026-07-01), and firing this mid-retry only adds a spurious
-// disconnect/reconnect. This is a last-resort backstop for a genuine stall,
-// not a speed guarantee.
-#define ROAM_RECONNECT_SAFETY_NET_US (300 * 1000000LL)   // 5 min
-#endif
 static int64_t  boot_time_us       = 0;
 static int64_t  sta_transition_us  = 0;
 static bool     g_have_sta_creds   = false;
@@ -582,6 +576,12 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     }
     case WIFI_EVENT_STA_DISCONNECTED: {
         wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *)data;
+#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
+        // Before g_sta_associated: the main loop reads them the other way round
+        // and must not see "not linked" together with an old time.
+        __atomic_store_n(&s_last_wifi_attempt_ms,
+                         (uint32_t)(esp_timer_get_time() / 1000), __ATOMIC_SEQ_CST);
+#endif
         __atomic_store_n(&g_sta_associated, false, __ATOMIC_SEQ_CST);
         n_disconnects++;
         // V2.8.49: every attempt is counted, but only some get a line of their
@@ -2154,13 +2154,6 @@ void app_main(void) {
     TickType_t tx_interval = pdMS_TO_TICKS(tx_interval_cfg_ms);
     TickType_t last_tx = xTaskGetTickCount();
 
-#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
-    // When we defer a disconnect to the roaming app, the time we started waiting
-    // for it to bring the link back (0 = currently connected). Drives the
-    // reconnect safety-net below. app_main never returns, so a plain local persists.
-    int64_t t_roam_defer_us = 0;
-#endif
-
     while (1) {
         {
             const uint32_t lw_ms = lorawan_cycle_interval_ms();
@@ -2209,15 +2202,13 @@ void app_main(void) {
             // while connected or mid attempt. Closes the ~10 s tail-lag seen
             // after a router reboot where STA held an IP but MQTT sat idle.
             mqtt_kick_reconnect();
-#if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
-            t_roam_defer_us = 0;   // back online — disarm the reconnect safety-net
-#endif
         }
         // V2.8.49: only while the outage lasts. If this task was busy (FTP
         // upload, MQTT stop) during a short one, both bits arrive together, and
-        // the code below would re-arm the safety-net on a node that is back
-        // online. The event task writes .active before it sets the bit, so a
-        // new disconnect after this check wakes the next pass.
+        // the code below would start a needless connect on a node that is back
+        // online (boards without the roaming app). The event task writes .active
+        // before it sets the bit, so a new disconnect after this check wakes the
+        // next pass.
         if ((bits & EV_DISCONNECTED) &&
             __atomic_load_n(&s_wifi_outage.active, __ATOMIC_RELAXED)) {
             if (!g_sta_connect_allowed) {
@@ -2248,7 +2239,6 @@ void app_main(void) {
             // #3) — when deferring it timestamps the cycle for the next assoc-time.
             if (n_connects > 0) {
                 mark_attempt();
-                if (t_roam_defer_us == 0) t_roam_defer_us = esp_timer_get_time();
                 if (log_retry) {
                     ESP_LOGI(TAG, "disconnected — reconnect owned by roaming app (attempt #%" PRIu32 ")",
                              n_attempts);
@@ -2612,23 +2602,30 @@ void app_main(void) {
         }
 
 #if CONFIG_ESP_WIFI_ENABLE_ROAMING_APP
-        // V2.5.34 reconnect safety-net: post-association (n_got_ip>0, so the
-        // startup watchdog above is disarmed) we hand reconnects to the roaming
-        // app. If it ever stalls — fails to bring the link back — nobody else
-        // would, so after ROAM_RECONNECT_SAFETY_NET_US with no IP force one
-        // esp_wifi_connect() ourselves and re-arm to retry. Cleared on GOT_IP.
-        // The multi-minute window is deliberate: it lets the app own ordinary
-        // roams/reconnects end to end (a router reboot alone can take 1-2 min
-        // of its own retries to resolve) without this backstop racing it and
-        // forcing a spurious disconnect mid-retry; it only fires on a genuine
-        // stall (defence-in-depth for the experimental roaming app).
-        if (g_sta_connect_allowed && n_got_ip > 0 && t_roam_defer_us > 0 &&
-            (esp_timer_get_time() - t_roam_defer_us) > ROAM_RECONNECT_SAFETY_NET_US) {
-            ESP_LOGW(TAG, "roaming app did not reconnect within %llds — forcing connect",
-                     (long long)(ROAM_RECONNECT_SAFETY_NET_US / 1000000));
-            mark_attempt();
-            esp_wifi_connect();
-            t_roam_defer_us = esp_timer_get_time();   // re-arm for the next interval
+        // V2.5.34, new rule in V2.8.50: backup for the roaming app, which owns the
+        // reconnect once the node has been linked (see EV_DISCONNECTED above). The
+        // app tries once per disconnect event. If that one attempt is lost (e.g. no
+        // memory for the event copy), no further event comes, and the start-up
+        // watchdog above is off after the first IP address: the node would stay
+        // offline until somebody restarts it. A failed attempt ends in a
+        // disconnect, so a long time without one means that nobody is trying.
+        // While linked without an IP address it does nothing on purpose: there
+        // esp_wifi_connect() keeps the link and does not restart DHCP (tested
+        // 2026-12-31 on IDF v6.0.3), and lwIP goes on asking for an address.
+        if (n_connects > 0) {
+            // Read in this order, see the STA_DISCONNECTED handler.
+            const bool     linked  = __atomic_load_n(&g_sta_associated, __ATOMIC_SEQ_CST);
+            const bool     outage  = __atomic_load_n(&s_wifi_outage.active, __ATOMIC_SEQ_CST);
+            const uint32_t last_ms = __atomic_load_n(&s_last_wifi_attempt_ms, __ATOMIC_SEQ_CST);
+            const uint32_t now_ms  = (uint32_t)(esp_timer_get_time() / 1000);
+            if (wifi_reconnect_stalled(outage, linked, now_ms, last_ms)) {
+                mark_attempt();
+                const esp_err_t err = esp_wifi_connect();
+                ESP_LOGW(TAG, "no WiFi activity for %u s while offline — connecting: %s",
+                         (unsigned)(WIFI_STALL_MS / 1000u), esp_err_to_name(err));
+                // Next try after another full interval, if this one is lost too.
+                __atomic_store_n(&s_last_wifi_attempt_ms, now_ms, __ATOMIC_SEQ_CST);
+            }
         }
 #endif
 

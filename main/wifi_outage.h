@@ -1,8 +1,9 @@
 #pragma once
 
 /** @file
- *  @brief What to log during a WiFi outage (V2.8.49). Pure functions, free of
- *  ESP-IDF, so the host tests can cover them.
+ *  @brief What to log during a WiFi outage (V2.8.49) and when to step in
+ *  because nobody reconnects (V2.8.50). Pure functions, free of ESP-IDF, so the
+ *  host tests can cover them.
  *
  *  While the access point is out of reach the driver reports a failed attempt
  *  about every 2.4 s. One log line for each of them fills the log ring and, on
@@ -16,8 +17,8 @@
  *  A failed first connect after boot counts as an outage too, so "WiFi back"
  *  can appear although there was no connection before.
  *
- *  Not thread-safe: all calls belong on the event-loop task. Only
- *  wifi_outage_t::active and ::number may be read from another task.
+ *  Not thread-safe: all calls with a wifi_outage_t belong on the event-loop
+ *  task. Only its .active and .number may be read from another task.
  */
 
 #include <inttypes.h>
@@ -43,6 +44,11 @@
 /** @brief Enough for the longest line: 8 reasons of 3 digits plus "other",
  *  each with a 10-digit count (host-tested). */
 #define WIFI_OUTAGE_LINE_MAX      224u
+
+/** @brief So long without a disconnect while offline means that nobody is
+ *  trying to connect any more. A failed attempt ends in a disconnect after 2 to
+ *  13 s; the longest time seen on a very weak link was 66 s. */
+#define WIFI_STALL_MS             120000u
 
 /** @brief State of the current outage (zero-initialise). */
 typedef struct {
@@ -113,6 +119,21 @@ static inline bool wifi_outage_end(wifi_outage_t *o) {
     const bool was_active = o->active;
     o->active = false;
     return was_active;
+}
+
+/** @brief Has everybody stopped trying to reconnect? Unlike "no IP address for
+ *  N minutes", this stays false while the access point is just out of reach.
+ *  @param outage           wifi_outage_t::active
+ *  @param linked           associated with an access point (with or without IP)
+ *  @param now_ms           uptime, may have wrapped (every 49.7 days)
+ *  @param last_attempt_ms  uptime of the last disconnect or forced connect
+ *  @return true if the caller should start a connection attempt itself
+ */
+static inline bool wifi_reconnect_stalled(bool outage, bool linked, uint32_t now_ms,
+                                          uint32_t last_attempt_ms) {
+    // Signed difference: right across the wrap, and a last_attempt_ms slightly
+    // ahead of now_ms (read in the other order) counts as "just now", not as 49 days.
+    return outage && !linked && (int32_t)(now_ms - last_attempt_ms) >= (int32_t)WIFI_STALL_MS;
 }
 
 /** @brief Write the summary line, most frequent reason first, e.g.

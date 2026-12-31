@@ -9,6 +9,25 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.50 — The WiFi reconnect timer starts only when it is needed
+
+For boards with PSRAM (all except the Heltec WiFi LoRa 32 V2). No change in how
+the nodes measure or upload their data, and no change to the settings.
+
+1. **The reconnect timer no longer starts during a normal WiFi outage.** It is a
+   backup in case the normal reconnect stops working. Until now it started
+   whenever a node had no IP address for 5 minutes, also when the access point
+   was just out of reach and the node was still trying. It now starts only if
+   the node is not connected to an access point and no connection attempt has
+   ended for 2 minutes; normally one fails every few seconds. The line
+   `roaming app did not reconnect within 300s — forcing connect` is gone.
+2. **A node that has stopped trying is back online sooner**: the timer now needs
+   2 minutes instead of 5. The log then shows `no WiFi activity for 120 s while
+   offline — connecting: ESP_OK`. This has not been seen on a node in normal
+   use.
+
+---
+
 ## V2.8.49 — Short summaries in the log during a WiFi outage
 
 For all boards. No change in how the nodes measure or upload their data, and

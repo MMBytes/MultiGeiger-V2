@@ -1200,6 +1200,28 @@ static int test_wifi_outage_table_full_and_line_max(void) {
     return 1;
 }
 
+// V2.8.50: step in only if nobody tries to connect any more.
+static int test_wifi_reconnect_stalled(void) {
+    const uint32_t t = 1000000u;
+    // Offline and quiet: exactly from the limit on.
+    EXPECT_TRUE(!wifi_reconnect_stalled(true, false, t + WIFI_STALL_MS - 1u, t));
+    EXPECT_TRUE(wifi_reconnect_stalled(true, false, t + WIFI_STALL_MS, t));
+    // Never while linked (waiting for DHCP) or without an outage.
+    EXPECT_TRUE(!wifi_reconnect_stalled(true, true, t + 10u * WIFI_STALL_MS, t));
+    EXPECT_TRUE(!wifi_reconnect_stalled(false, false, t + 10u * WIFI_STALL_MS, t));
+    // A time slightly ahead of now counts as "just now".
+    EXPECT_TRUE(!wifi_reconnect_stalled(true, false, t, t + 5u));
+    // Across the 32-bit wrap: 50 s are not enough, 120 s are.
+    const uint32_t before_wrap = UINT32_MAX - 9999u;
+    EXPECT_TRUE(!wifi_reconnect_stalled(true, false, 40000u, before_wrap));
+    EXPECT_TRUE(wifi_reconnect_stalled(true, false, 110000u, before_wrap));
+    // A long outage with a failed attempt every 66 s (longest gap seen).
+    for (uint32_t last = 0; last < 3600000u; last += 66000u) {
+        EXPECT_TRUE(!wifi_reconnect_stalled(true, false, last + 66000u, last));
+    }
+    return 1;
+}
+
 // V2.8.41 "wait while MQTT is connecting" (FTP upload, PSA refresh) and the
 // 30 s retry check.
 static int test_mqtt_wait_rule(void) {
@@ -7149,6 +7171,7 @@ int main(int argc, char **argv) {
     RUN(test_wifi_outage_real_replay);
     RUN(test_wifi_outage_start_and_end);
     RUN(test_wifi_outage_table_full_and_line_max);
+    RUN(test_wifi_reconnect_stalled);
     RUN(test_osm_may_retry);
     RUN(test_tx_rc_classification);
 

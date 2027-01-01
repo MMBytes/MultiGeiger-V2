@@ -2219,7 +2219,7 @@ static esp_err_t update_get(httpd_req_t *req) {
         "<p>Select a firmware .bin for " UPLOAD_PROMPT_BOARD ".</p>"
         UPLOAD_PROMPT_HW_NOTE
         // V2.8.35: the handler first waits for a running upload round
-        // (OTA_TX_WAIT_MAX_S = 4 min) and the LoRaWAN stop (up to 60 s), so
+        // (OTA_TX_WAIT_MAX_S = 4 min) and a LoRaWAN transmission (up to 60 s), so
         // the progress bar stops for a while (2026-11-25 bench test, Chrome:
         // jumps to ~12 % = what Windows buffers, stands still for the full
         // 300 s wait, then completes; no browser timeout). A reload then
@@ -2432,7 +2432,7 @@ static bool ota_explain_wrong_chip(httpd_req_t *req, const esp_partition_t *targ
 // so the ~250-line body doesn't have to set/clear main_ota_in_progress
 // at every one of its ~17 return paths. The wrapper sets the flag once
 // after auth/CSRF pass, calls the inner function, and clears the flag
-// before returning regardless of inner's outcome. See main_status.h
+// before returning unless a new image was committed. See main_status.h
 // main_ota_begin() doc for the WHY (gates the main loop's TX-cycle
 // scheduler so OTA gets the WiFi airtime to itself).
 static esp_err_t update_post_inner(httpd_req_t *req);
@@ -2483,13 +2483,26 @@ static esp_err_t update_post(httpd_req_t *req) {
     log_access(req, "POST /update");
     if (!check_auth(req)) return ESP_OK;
     if (!check_same_origin(req)) return ESP_OK;
+    // V2.8.51: requests are handled one at a time, so the flag is still set here
+    // only after a successful update whose reboot has not happened yet (up to
+    // about a minute, syslog delivery). A second update would erase the image
+    // just written, and a refused one would clear the flag too early.
+    if (main_ota_in_progress()) {
+        ESP_LOGW(TAG, "OTA refused: an update was just applied, the node is about to restart");
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+        httpd_resp_sendstr(req, "An update was just applied. The node is restarting; try again in a minute or two.");
+        return ESP_OK;
+    }
     main_ota_begin();
     s_ota_committed = false;
     ota_log_hv_ontime("pre", 0);
     const int64_t t_ota_us = esp_timer_get_time();
     esp_err_t result = update_post_inner(req);
     ota_log_hv_ontime("ota", t_ota_us);
-    main_ota_end();
+    // V2.8.51: after a successful update the flag stays set until the reboot, so
+    // the LoRaWAN worker starts no exchange that the reboot would cut off.
+    if (!s_ota_committed) main_ota_end();
     return result;
 }
 
@@ -2546,7 +2559,7 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
     // we set the flag, then read tx_is_idle() — seq-cst on both sides).
     // The 4 min are a safety net: a stuck worker can never block the OTA
     // that fixes it. Only many unreachable services in one round take longer
-    // (e.g. a WAN outage). With up to 60 s for the LoRaWAN stop below, an
+    // (e.g. a WAN outage). With up to 60 s for the LoRaWAN wait below, an
     // upload client needs ~5 min before the first byte is read: our scripts
     // allow 600 s (curl -m) / 420 s per socket operation. The web pages do
     // not answer while this handler waits.
@@ -2594,12 +2607,13 @@ static esp_err_t update_post_inner(httpd_req_t *req) {
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
-    // V2.8.12: stop the LoRaWAN worker too and let a running exchange finish.
+    // V2.8.12: let a running LoRaWAN exchange finish too; main_ota_begin() keeps
+    // the worker from starting another one until the update has ended.
     // An RX-window DIO1 interrupt during the flash writes below (cache off,
     // RadioLib's callback in flash) hung the XIAO into an interrupt-watchdog
     // reset on 2026-10-18 — the OTA had started mid port-2 exchange. The stub
     // returns true at once on boards without the radio / with LoRaWAN off.
-    if (!lorawan_suspend(60000)) {
+    if (!lorawan_wait_quiet(60000)) {
         ESP_LOGW(TAG, "OTA prep: LoRaWAN transmission (with its repeats and receive windows) still running after 60 s — "
                       "proceeding anyway");
     }

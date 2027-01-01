@@ -23,6 +23,7 @@ idf_component_register(
         "ntp.c"
         "gnss.c"
         "transmission.c"
+        "tx_payload.c"
         "bme280.c"
         "bme688.c"
         "sht45.c"

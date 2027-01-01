@@ -63,6 +63,22 @@ static inline bool lw_sched_port2_due(bool tube, bool sent_once, uint32_t now_s,
     return (uint32_t)(now_s - last_s) >= LW_PORT2_MIN_GAP_S;
 }
 
+/** @brief May this cycle's reading go out as a port-2 frame? (V2.8.51)
+ *
+ *  The frame has a fixed place for T, H and P and no way to say "missing". A
+ *  node without a humidity or pressure sensor still sends, with 0 in that
+ *  place: 0 % and 0 hPa do not occur, so a decoder can tell. If a sensor the
+ *  node DOES have failed, the frame is skipped: one wrong 0 among real values
+ *  is worse than one missing frame. Temperature must be there, because 0 would
+ *  read as a real 0 degrees C.
+ *  @param have_t,have_h,have_p  measured in this cycle
+ *  @param has_h,has_p           the node has a sensor for it: one was found at boot
+ *                              (env_h_present() / env_p_present())
+ */
+static inline bool lw_port2_allowed(bool have_t, bool have_h, bool have_p, bool has_h, bool has_p) {
+    return have_t && (have_h || !has_h) && (have_p || !has_p);
+}
+
 /** @brief Decode the `lorawan_dr` setting: 0 = ADR (network-controlled, the
  *         default), 1..6 = fixed DR0..DR5.
  *  @return true and *dr set for a fixed data rate; false for ADR (or an out-

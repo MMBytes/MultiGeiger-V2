@@ -42,6 +42,7 @@ extern "C" {
 // behind it in one applog line, or applog cuts the end off (after the UTF-8 trim).
 static_assert(LW_RXOBS_LINE_MAX + 56 <= APPLOG_LINE_MAX, "rx windows line would not fit applog's line");
 #include "log_ftp.h"         // log_ftp_is_busy()
+#include "main_status.h"     // V2.8.51: main_ota_in_progress()
 #include "tube.h"            // tube_isr_service_installed()
 #include "config.h"
 #include "ntp.h"       // ntp_boot_epoch() — "has SNTP ever synced" gate for time sync
@@ -177,8 +178,8 @@ public:
         // failure is a clean reset, not corruption.
         // V2.8.12 UPDATE: it happened — XIAO 2026-10-18, an OTA started mid
         // exchange while NbTrans=3 kept the radio busy ~20 s per 120 s cycle
-        // (TG1WDT_SYS_RST). The OTA path is now closed by lorawan_suspend()
-        // (OTA-suspension block below). Still OPEN for other flash writers
+        // (TG1WDT_SYS_RST). The OTA path is now closed by exchange_begin()
+        // (OTA-pause block below). Still OPEN for other flash writers
         // during an RX window (/config Save's nvs_commit, cert/config writes).
         // Candidate full fix, not done yet: an ISR-free HAL — attachInterrupt()
         // only stores pin + callback and yield() polls DIO1 and calls it from
@@ -310,12 +311,13 @@ static const LoRaWANBand_t *s_band = NULL;    // the region's band plan, set in 
 static bool    s_fixed_dr = false;
 static uint8_t s_fixed_dr_value = 0;
 
-// --- OTA suspension (V2.8.12) --------------------------------------------------
+// --- OTA pause (V2.8.12) -------------------------------------------------------
 //
 // s_busy: the worker is inside a radio exchange (join attempt or uplink with
-// its RX windows). s_suspended: set once by lorawan_suspend() (OTA prep, httpd
-// task), never cleared — the OTA ends in a reboot either way, and a failed
-// OTA losing LoRaWAN until the next reboot is the safe side.
+// its RX windows). It starts none while main_ota_in_progress() is set, the flag
+// that also holds back the WiFi uploads. V2.8.51: so LoRaWAN goes on by itself
+// after a failed OTA (an own flag, never cleared, kept it off until a reboot).
+// After a successful one the flag stays set until the reboot (update_post()).
 //
 // Why: RadioLib's DIO1 callback lives in flash while the GPIO ISR dispatcher
 // runs under ESP_INTR_FLAG_IRAM (see attachInterrupt() above). An RX-window
@@ -325,12 +327,11 @@ static uint8_t s_fixed_dr_value = 0;
 // NbTrans=3 keeping the radio busy ~20 s per 120 s cycle).
 //
 // Handshake (both sides seq-cst, Dekker-style): the worker publishes
-// s_busy=true BEFORE reading s_suspended; lorawan_suspend() publishes
-// s_suspended=true BEFORE reading s_busy. Whatever the interleaving, either
-// the worker sees the suspension and backs out, or the OTA side sees busy and
-// waits for the exchange to end — never both proceed.
+// s_busy=true BEFORE reading the OTA flag; update_post() sets the flag BEFORE
+// lorawan_wait_quiet() reads s_busy. Whatever the interleaving, either the
+// worker sees the OTA and backs out, or the OTA side sees busy and waits for
+// the exchange to end — never both proceed.
 static bool s_busy = false;
-static bool s_suspended = false;
 
 // V2.8.15: s_busy also keeps the exchange apart from the WiFi uploads on a
 // node that uses both (radio_turn_rule.h). Same handshake, other partners:
@@ -352,15 +353,23 @@ static const char *turn_what(bool round, bool ftps) {
     return "the upload round";
 }
 
-// Enter one radio exchange. False = suspended for OTA: do not touch the radio.
-static bool exchange_begin(void) {
-    const int64_t t0 = esp_timer_get_time();
+// Enter one radio exchange: returns when the radio may be used. A frame held
+// back by an OTA goes out after it; it carries its own dt, so it stays right.
+static void exchange_begin(void) {
+    int64_t t0 = esp_timer_get_time();
     bool held_by_round = false, held_by_ftps = false;   // what we waited for (log only)
     for (;;) {
         __atomic_store_n(&s_busy, true, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&s_suspended, __ATOMIC_SEQ_CST)) {
+        if (main_ota_in_progress()) {
             __atomic_store_n(&s_busy, false, __ATOMIC_SEQ_CST);
-            return false;
+            ESP_LOGI(TAG, "paused: a firmware update is running");
+            while (main_ota_in_progress()) vTaskDelay(pdMS_TO_TICKS(TURN_POLL_MS));
+            ESP_LOGI(TAG, "the firmware update ended without a restart — LoRaWAN goes on");
+            // Start the wait for WiFi transfers afresh: the time of the update
+            // must not count towards TURN_WAIT_MAX_MS.
+            t0 = esp_timer_get_time();
+            held_by_round = held_by_ftps = false;
+            continue;   // raise s_busy again and re-check, as on entry
         }
         const int64_t waited_ms = (esp_timer_get_time() - t0) / 1000;
         const bool round_idle = tx_is_idle();
@@ -370,26 +379,20 @@ static bool exchange_begin(void) {
                 ESP_LOGI(TAG, "waited %.1f s for %s to finish before using the radio", (double)waited_ms / 1000.0,
                          turn_what(held_by_round, held_by_ftps));
             }
-            return true;
+            return;
         }
         held_by_round = held_by_round || !round_idle;
         held_by_ftps  = held_by_ftps || ftps_busy;
         if (waited_ms >= (int64_t)TURN_WAIT_MAX_MS) {
             ESP_LOGW(TAG, "%s still running after %lu s — using the radio anyway",
                      turn_what(held_by_round, held_by_ftps), (unsigned long)(TURN_WAIT_MAX_MS / 1000));
-            return true;
+            return;
         }
         __atomic_store_n(&s_busy, false, __ATOMIC_SEQ_CST);   // yield to the upload
         vTaskDelay(pdMS_TO_TICKS(TURN_POLL_MS));
     }
 }
 static void exchange_end(void) { __atomic_store_n(&s_busy, false, __ATOMIC_SEQ_CST); }
-
-// Suspended worker parks here until the OTA's reboot. Never returns.
-[[noreturn]] static void park_for_ota(void) {
-    ESP_LOGI(TAG, "suspended for OTA — no further radio activity until reboot");
-    for (;;) vTaskDelay(portMAX_DELAY);
-}
 
 #if HAL_HAS_LORA_FEM
 // V2.8.19: front-end type, probed once: -1 = not yet, 0 = GC1109 (or an
@@ -1535,7 +1538,7 @@ static void timesync_apply(uint32_t unix_s, uint16_t ms) {
 // frame right after port 1, which waits ~100 x the port-1 exchange's air
 // time (~2.5 min at SF12; ~128 x under a 1/128 network limit). So wait here
 // instead of losing the frame — outside exchange_begin(), so an OTA can
-// still suspend the worker meanwhile — unless the wait would exceed
+// still start meanwhile — unless the wait would exceed
 // DUTY_WAIT_MAX_MS, then skip it (counted as duty_skipped).
 //
 // `what` is the payload summary for the "uplink OK" line. Returns
@@ -1577,7 +1580,7 @@ static int16_t uplink_exchange(GeigerNode &node, const uint8_t *data, size_t len
                  (double)wait_ms / 1000.0, (unsigned)port);
         vTaskDelay(pdMS_TO_TICKS(wait_ms) + 1);
     }
-    if (!exchange_begin()) park_for_ota();
+    exchange_begin();
     LoRaWANEvent_t ev_up = {}, ev_dn = {};
     *dl_len = 0;
     rxobs_begin(&s_obs, node.nbTransNow());   // NbTrans read BEFORE the exchange changes it
@@ -1746,6 +1749,7 @@ static bool     s_p2_sent_once   = false;
 static uint32_t s_p2_last_s      = 0;
 static bool     s_nothing_logged = false;
 static bool     s_p2_nan_logged  = false;   // V2.8.27: "not a number" line logged once
+static bool     s_p2_incomplete_logged = false;   // V2.8.51: "incomplete" line logged once
 
 static void lorawan_task(void *arg) {
     (void)arg;
@@ -1891,7 +1895,7 @@ static void lorawan_task(void *arg) {
         const RadioLibTime_t jwait_ms = node.timeUntilUplink();
         if (jwait_ms > 0) vTaskDelay(pdMS_TO_TICKS(jwait_ms) + 1);
         if (join_dr_steps && !session_pending) set_cycle_sf(sf_of_dr(band, join_dr));
-        if (!exchange_begin()) park_for_ota();
+        exchange_begin();
         // The observer tells join accepts from data frames by own_addr == 0
         // (RadioLib: sessionStatus ACTIVATING); reset it per attempt so a
         // rejoin later in the same boot reads its accept right.
@@ -2024,7 +2028,7 @@ static void lorawan_task(void *arg) {
     for (;;) {
         if (xQueueReceive(s_q, &snap, portMAX_DELAY) != pdTRUE) continue;
         // (V2.8.12: s_busy is now raised per radio exchange inside
-        // uplink_exchange(), together with the OTA-suspension check.)
+        // uplink_exchange(), together with the OTA check.)
 
         // V2.8.14 frame plan (lorawan_sched.h): port 1 only with a tube;
         // port 2 every cycle on an environment-only node, at most hourly
@@ -2032,11 +2036,28 @@ static void lorawan_task(void *arg) {
         // queues no MAC request either.
         const bool send_p1 = snap.tube_valid;
         uint8_t p2[5];
-        const bool have_p2 = snap.env_valid &&
+        const bool env_any = snap.have_t || snap.have_h || snap.have_p;
+        const bool env_ok  = lw_port2_allowed(snap.have_t, snap.have_h, snap.have_p,
+                                              snap.has_h, snap.has_p);
+        const bool have_p2 = env_ok &&
                              lw_build_port2(p2, snap.temperature_c, snap.humidity_pct, snap.pressure_pa);
+        // V2.8.51: a sensor of this node failed. s_p2_last_s stays as it is, so
+        // the next complete reading goes out at once. (If nothing could be read
+        // at all, main.c has already logged "read failed".)
+        const char *missing = !snap.have_t ? "temperature"
+                            : (snap.has_h && !snap.have_h) ? "humidity" : "pressure";
+        if (env_any && !env_ok) {
+            if (!s_p2_incomplete_logged) {
+                ESP_LOGW(TAG, "environment reading incomplete (no %s value) — no port 2 (environment) "
+                              "frame until a complete reading comes back", missing);
+                s_p2_incomplete_logged = true;
+            }
+        } else if (have_p2) {
+            s_p2_incomplete_logged = false;
+        }
         // V2.8.27: lw_build_port2 refuses a reading that is not a number —
         // say so once (until a valid reading comes back), not silently.
-        if (snap.env_valid && !have_p2) {
+        if (env_ok && !have_p2) {
             if (!s_p2_nan_logged) {
                 ESP_LOGW(TAG, "environment reading is not a number (T=%.1f H=%.1f P=%.0f) — "
                               "port 2 (environment) skipped until a valid reading comes back",
@@ -2052,7 +2073,11 @@ static void lorawan_task(void *arg) {
         if (!send_p1 && !send_p2) {
             if (!s_nothing_logged) {
                 // V2.8.27: name the real reason when a reading exists but was refused.
-                if (snap.env_valid && !have_p2) {
+                if (env_any && !env_ok) {
+                    ESP_LOGW(TAG, "nothing to send: no Geiger tube enabled and the environment "
+                                  "reading is incomplete, no %s value (logged once until a frame "
+                                  "goes out again)", missing);
+                } else if (env_ok && !have_p2) {
                     ESP_LOGW(TAG, "nothing to send: no Geiger tube enabled and the environment "
                                   "reading is not a number (logged once until a frame goes out again)");
                 } else {
@@ -2253,16 +2278,13 @@ bool lorawan_is_idle(void) {
 
 bool lorawan_on_air(void) { return __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST); }
 
-bool lorawan_is_suspended(void) { return __atomic_load_n(&s_suspended, __ATOMIC_SEQ_CST); }
-
-// OTA prep (httpd task). Publishes the suspension, then waits for any
-// exchange already on air — join attempt or uplink incl. its RX windows — to
-// finish. Deliberately NOT lorawan_is_idle(): a queued snapshot is harmless
-// (the worker discards it once suspended), and during a join backoff the
-// queue legitimately stays full for minutes. See the OTA-suspension block
-// at the top of this file for the handshake and the 2026-10-18 crash.
-bool lorawan_suspend(uint32_t timeout_ms) {
-    __atomic_store_n(&s_suspended, true, __ATOMIC_SEQ_CST);
+// OTA prep (httpd task), after main_ota_begin(): waits for any exchange already
+// on air — join attempt or uplink incl. its RX windows — to finish.
+// Deliberately NOT lorawan_is_idle(): a queued snapshot is harmless (the worker
+// holds it back until the OTA ends), and during a join backoff the queue
+// legitimately stays full for minutes. See the OTA-pause block at the top of
+// this file for the handshake and the 2026-10-18 crash.
+bool lorawan_wait_quiet(uint32_t timeout_ms) {
     const int64_t t0 = esp_timer_get_time();
     const int64_t deadline = t0 + (int64_t)timeout_ms * 1000;
     while (__atomic_load_n(&s_busy, __ATOMIC_SEQ_CST)) {

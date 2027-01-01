@@ -57,11 +57,12 @@ static inline bool rt_lorawan_may_start(bool tx_idle, bool ftps_busy) {
  *  before the OTA and the OTA waits for it, or it sees the flag and backs off.
  *  Before, an upload could still start after the OTA's wait for the upload
  *  round had ended (while a round runs tx_idle already holds it back) and
- *  before log_ftp_pause() — the poll gap and the LoRaWAN stop in between.
+ *  before log_ftp_pause() — the poll gap and the LoRaWAN wait in between.
  *
  *  @param tx_idle          tx_is_idle(): no WiFi upload round running or queued
  *  @param on_air           lorawan_on_air(): a LoRaWAN exchange is running
- *  @param ota_in_progress  main_ota_in_progress(): POST /update is being handled
+ *  @param ota_in_progress  main_ota_in_progress(): POST /update is being handled,
+ *                          or has succeeded and the reboot is due
  */
 static inline bool rt_ftps_may_start(bool tx_idle, bool on_air, bool ota_in_progress) {
     return tx_idle && !on_air && !ota_in_progress;

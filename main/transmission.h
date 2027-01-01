@@ -67,13 +67,17 @@ typedef struct {
     // V2.6.1: tube type index (tube_type_t) driving the cps→µSv/h dose factor.
     // Snapshotted from config_t.tube_type alongside tube_enabled so the worker
     // task derives dose with a stable factor even if /config Save swaps the tube
-    // mid-cycle. Used by send_sensorcommunity / send_radmon / send_thingspeak /
-    // send_osm via tube_cps_to_usvph().
+    // mid-cycle. Used by tx_payload.c via tube_cps_to_usvph().
     uint32_t tube_type;
 
-    // BME280 environmental readings. bme_valid = false means the sensor is
-    // absent or the last read failed — skip the T/H/P fields in the payloads.
+    // Environmental readings. bme_valid = at least one of the three was measured
+    // this cycle. have_t/h/p say which (V2.8.51): a node can have no pressure or
+    // humidity sensor, or one chip can fail. A value without its flag is 0 and
+    // must be left out of the payloads, never sent.
     bool  bme_valid;
+    bool  have_t;
+    bool  have_h;
+    bool  have_p;
     float bme_temperature_c;
     float bme_humidity_pct;
     float bme_pressure_pa;
@@ -156,7 +160,7 @@ typedef struct {
 
     // ThingSpeak — generic GET channel update keyed by the channel write API
     // key. field1=CPM, field2=µSv/h, field3/4=cpm5/cpm15 (rolling 5/15 min,
-    // = CPM during ramp-up), +field5/6/7=T/H/P when bme_valid. HTTPS supported. V2.5.1.
+    // = CPM during ramp-up), +field5/6/7=T/H/P, each only if measured. HTTPS supported. V2.5.1.
     tx_target_t thingspeak;
     char thingspeak_api_key[CFG_TOKEN_MAX + 1];
 

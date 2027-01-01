@@ -124,9 +124,10 @@ bool main_services_suspended(void) {
 }
 
 // V2.4.24: OTA-in-progress flag. Non-sticky (unlike g_services_suspended).
-// Set on entry to update_post, cleared on every return path. Read by the
-// main loop's TX-cycle scheduler to skip do_tx_cycle while an OTA upload
-// is consuming the WiFi link.
+// Set on entry to update_post, cleared when the update has failed; after a
+// successful one it stays set until the reboot (V2.8.51). Read by the main
+// loop's TX-cycle scheduler to skip do_tx_cycle while an OTA upload is
+// consuming the WiFi link, and by the LoRaWAN worker (exchange_begin()).
 // V2.8.35: seq-cst atomics (was plain volatile). The TX worker also reads it,
 // right after publishing its busy flag, while update_post_inner() sets it and
 // then reads tx_is_idle(): that store->load handshake across two cores needs
@@ -651,7 +652,8 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
 static void build_tx_context(tx_context_t *ctx,
                              uint32_t dt_ms, uint32_t counts, uint32_t hv_pulses,
                              uint32_t min_us, uint32_t max_us,
-                             bool bme_valid, float bme_t, float bme_h, float bme_p,
+                             bool have_t, bool have_h, bool have_p,
+                             float bme_t, float bme_h, float bme_p,
                              bool pm_valid, const pm_sample_t *pm,
                              bool noise_valid, const noise_sample_t *noise) {
     memset(ctx, 0, sizeof(*ctx));
@@ -689,7 +691,10 @@ static void build_tx_context(tx_context_t *ctx,
     wifi_ap_record_t ap_rec = { 0 };
     ctx->rssi = main_sta_ap_info(&ap_rec) ? ap_rec.rssi : -127;
 
-    ctx->bme_valid            = bme_valid;
+    ctx->bme_valid            = have_t || have_h || have_p;
+    ctx->have_t               = have_t;
+    ctx->have_h               = have_h;
+    ctx->have_p               = have_p;
     ctx->bme_temperature_c    = bme_t;
     ctx->bme_humidity_pct     = bme_h;
     ctx->bme_pressure_pa      = bme_p;
@@ -887,8 +892,6 @@ static void display_live_tick(uint32_t now_ms, bool use_filtered) {
  *         only the after-round call logs, and says the queued data goes out
  *         after the join; the interval-change call stays silent then (at boot
  *         nothing is queued yet, and a quick join sends at the first round).
- *         V2.8.35: once an OTA suspended the worker (joined or not), the
- *         after-round call says LoRaWAN is paused until the next reboot.
  *
  *  V2.8.35 (user): the after-round line starts with "LoRaWAN transmission
  *  round started (data handed to the radio)" when the snapshot was really
@@ -911,18 +914,6 @@ static void log_next_uplink(TickType_t in_ticks, bool after_round) {
     lorawan_get_status(&st);
     const uint32_t in_ms = (uint32_t)pdTICKS_TO_MS(in_ticks);
     lorawan_note_next_round(in_ms);
-    // V2.8.35: a worker suspended for an OTA (lorawan_suspend(), never undone
-    // until reboot — also after a FAILED OTA) stays parked, joined or not: it
-    // neither joins nor sends, so neither "round started" nor "the first
-    // uplink follows the join" would be true. Say what really happens instead.
-    // The worker logs "suspended for OTA" once when it parks (at its next
-    // exchange attempt); this repeats it per round so the log of a node left
-    // in that state still explains why no LoRaWAN data goes out.
-    if (after_round && lorawan_is_suspended()) {
-        // WARN (user, V2.8.35): LoRaWAN stays off until a reboot — someone has to act.
-        ESP_LOGW(TAG, "LoRaWAN paused since an OTA update started — nothing is sent until the next reboot");
-        return;
-    }
     // Still joining (the schedule already follows the join data rate, on
     // every band: lorawan_setup() seeds it from the join DR, fixed plans like
     // AU915 included): no uplink goes out at the round — the worker sends the
@@ -945,7 +936,7 @@ static void log_next_uplink(TickType_t in_ticks, bool after_round) {
     // "round started (data handed to the radio)" only when do_tx_cycle()
     // really handed a snapshot over: it calls lorawan_transmit() only while
     // lorawan_enabled is set (read live — a plain Save can untick it without
-    // the reboot that stops the worker); the suspended case returned above.
+    // the reboot that stops the worker).
     // Otherwise the plain "next LoRaWAN round" text. Not covered: a round with
     // nothing to send (no tube, no environment reading) — only the worker
     // decides that, and it logs its own "nothing to send" warning.
@@ -1577,7 +1568,11 @@ static void do_tx_cycle(void) {
             .dt_ms         = dt_ms,
             .tube_nbr      = (uint8_t)g_cfg.tube_type,   // same 0-3 table V1.9/ttn2luft uses
             .tube_valid    = g_cfg.tube_enabled,   // V2.8.14: no tube -> no port-1 frame
-            .env_valid     = bme_valid,
+            .have_t        = have_t,
+            .have_h        = have_h,
+            .have_p        = have_p,
+            .has_h         = env_h_present(),
+            .has_p         = env_p_present(),
             .temperature_c = bme_t,
             .humidity_pct  = bme_h,
             .pressure_pa   = bme_p,
@@ -1613,8 +1608,8 @@ static void do_tx_cycle(void) {
     // the order was tx → mqtt, which meant the "mqtt: publish ok" line
     // landed in the middle of Madavi's TLS handshake log — visually
     // confusing in /log. Calling mqtt_publish_state first gives the LAN
-    // broker a head start: the PUBACK typically lands before Madavi's first
-    // log line (~1.7 s for cert validation alone), so the boot/cycle trace
+    // broker a head start: the "publish ok" line (message queued, V2.8.51)
+    // lands before Madavi's first log line, so the boot/cycle trace
     // reads cleanly as:
     //   CYCLE #N → heap → mqtt publish ok → Sending to Madavi → ...
     //
@@ -1633,7 +1628,7 @@ static void do_tx_cycle(void) {
     // expect per-cycle delta, matching V1.x firmware behaviour.
     tx_context_t ctx;
     build_tx_context(&ctx, dt_ms, counts, hv_pulses_delta, min_us, max_us,
-                     bme_valid, bme_t, bme_h, bme_p,
+                     have_t, have_h, have_p, bme_t, bme_h, bme_p,
                      pm_valid, &pm,
                      noise_valid, &noise);
     tx_transmit(&ctx);
@@ -2658,7 +2653,7 @@ void app_main(void) {
             // in progress — frees WiFi airtime for the OTA POST instead
             // of competing with it via three TLS handshakes to Madavi /
             // sensor.community / Radmon. Non-sticky: as soon as
-            // update_post returns (success or failure), the next main
+            // update_post returns after a failed update, the next main
             // tick fires the deferred TX cycle. We deliberately do NOT
             // advance last_tx in the skip case so the cycle fires
             // immediately on resume rather than after a fresh tx_interval.

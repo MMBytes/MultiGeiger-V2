@@ -18,11 +18,12 @@ function decodeUplink(input) {
   }
   if (input.fPort === 2 && b.length === 5) {
     var t = (b[0] << 8) + b[1]; if (t & 0x8000) t -= 0x10000; // s16
-    return { data: {
-      temperature_c: t / 10.0,
-      humidity_pct: b[2] / 2.0,
-      pressure_hpa: ((b[3] << 8) + b[4]) / 10.0
-    }};
+    var data = { temperature_c: t / 10.0 };
+    // 0 = the node has no sensor for it (neither 0 % nor 0 hPa occurs in air).
+    if (b[2] !== 0) data.humidity_pct = b[2] / 2.0;
+    var p = (b[3] << 8) + b[4];
+    if (p !== 0) data.pressure_hpa = p / 10.0;
+    return { data: data };
   }
   return { errors: ["unknown port/length: " + input.fPort + "/" + b.length] };
 }

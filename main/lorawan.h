@@ -32,7 +32,13 @@ typedef struct {
     uint8_t  tube_nbr;         // tube_type_t index — same 0-3 numbering V1.9/ttn2luft uses
     bool     tube_valid;       // V2.8.14: gate for the port-1 frame (tube_enabled) — an
                                //   environment-only node sends no counts frame
-    bool     env_valid;        // gate for the port-2 frame
+    // V2.8.51: gate for the port-2 frame, see lw_port2_allowed(). A value that
+    // was not measured is 0 below.
+    bool     have_t;           // measured in this cycle
+    bool     have_h;
+    bool     have_p;
+    bool     has_h;            // the node has a sensor for it
+    bool     has_p;
     float    temperature_c;
     float    humidity_pct;
     float    pressure_pa;
@@ -84,8 +90,7 @@ static inline void lorawan_setup(void) {}
 static inline void lorawan_transmit(const lorawan_snapshot_t *snap) { (void)snap; }
 static inline bool lorawan_is_idle(void) { return true; }
 static inline bool lorawan_on_air(void) { return false; }
-static inline bool lorawan_is_suspended(void) { return false; }
-static inline bool lorawan_suspend(uint32_t timeout_ms) { (void)timeout_ms; return true; }
+static inline bool lorawan_wait_quiet(uint32_t timeout_ms) { (void)timeout_ms; return true; }
 static inline uint32_t lorawan_cycle_interval_ms(void) { return 0; }
 static inline void lorawan_note_next_round(uint32_t in_ms) { (void)in_ms; }
 static inline void lorawan_get_status(lorawan_status_t *out) {
@@ -123,26 +128,20 @@ bool lorawan_is_idle(void);
  *         from any task (one seq-cst load). */
 bool lorawan_on_air(void);
 
-/** @brief True once lorawan_suspend() ran (OTA prep, V2.8.12): the worker
- *         sends nothing more until reboot, also after a failed OTA. main.c
- *         uses it to log "LoRaWAN paused … until the next reboot" per round
- *         instead of its "round started" / "still joining" lines while the
- *         worker is parked (V2.8.35). Safe from any task (one seq-cst load). */
-bool lorawan_is_suspended(void);
-
-/** @brief OTA prep (V2.8.12): stop all further LoRaWAN radio activity until
- *         reboot and wait for an exchange already on air to finish.
+/** @brief OTA prep (V2.8.12): wait for an exchange already on air to finish.
+ *         Call it after main_ota_begin(): while that flag is set the worker
+ *         starts no new exchange, and it goes on when the flag is cleared
+ *         after a failed OTA (V2.8.51).
  *
  *  An RX-window DIO1 interrupt while the OTA's flash writes have the cache
  *  disabled hangs the chip into an interrupt-watchdog reset (lorawan.cpp,
- *  OTA-suspension block). One-way: never resumed — the OTA reboots, and a
- *  failed OTA staying radio-silent until the next reboot is the safe side.
+ *  OTA-pause block).
  *  @param timeout_ms  maximum wait for the running exchange (join attempt or
  *                     uplink incl. RX windows; ~30 s worst case at SF12 with
  *                     NbTrans=3 — ~10 s per transmission incl. RX2 + tMax).
  *  @return true = radio quiet; false = still busy after timeout_ms.
  */
-bool lorawan_suspend(uint32_t timeout_ms);
+bool lorawan_wait_quiet(uint32_t timeout_ms);
 
 /** @brief TX-cycle interval LoRaWAN imposes (V2.8.14), in ms; 0 = none.
  *

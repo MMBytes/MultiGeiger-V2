@@ -9,7 +9,7 @@
 // -o test/run test/test_main.c main/history.c main/config_form.c
 // main/ota_guard_logic.c main/syslog_frame.c main/applog_ring.c
 // main/relp_proto.c main/relp_batch.c main/relp_session.c main/page_out.c
-// main/config_page.c main/tube_types.c && ./test/run [filter]`
+// main/config_page.c main/tube_types.c main/tx_payload.c -lm && ./test/run [filter]`
 // (Linux/macOS) — the flags and sources are HOST_TEST_CFLAGS / HOST_TEST_SRCS
 // in .github/workflows/_host-test.yml, which CI runs four ways (native,
 // valgrind, ASan+UBSan, -m32) for both build.yml and release.yml.
@@ -17,7 +17,8 @@
 // Scope: the pure, header-only modules — main/util.h, main/tube_logic.h,
 // main/lorawan_codec.h, (V2.7.3+) main/env_api.h and (V2.8.0+) main/tls_logic.h —
 // and (V2.8.8+) main/history.c, whose FreeRTOS / esp_log includes resolve to
-// test/shim/ and whose tube counters are faked in this file. The settings
+// test/shim/ and whose tube counters are faked in this file, and (V2.8.51+)
+// main/tx_payload.c, the upload bodies and URLs. The settings
 // schema main/config_fields.def is checked as data (review 2.1 C3a): NVS key
 // rules, bounds, defaults, and its match with the /config form in
 // main/config_page.c, read as text (so run from the repo root).
@@ -68,6 +69,8 @@
 #include "relp_batch.h"       // V2.8.42: ring bytes -> one RELP batch
 #include "relp_session.h"     // V2.8.42: RELP session, backoff, drain
 #include "wifi_outage.h"      // V2.8.49: what to log during a WiFi outage
+#include "tx_payload.h"       // V2.8.51: upload bodies and URLs
+#include "golden_payloads.h"  // V2.8.51: their texts as V2.8.50 sent them
 
 static int g_failures = 0;
 
@@ -7013,6 +7016,230 @@ static int test_relp_close_discards_until_eof(void) {
         }                                                                    \
     } while (0)
 
+// --- tx_payload ---------------------------------------------------------------
+// V2.8.51: what each upload target receives. Most servers answer 200/201 even
+// for a misnamed field, so only these texts show that a payload changed. The
+// buffers have the sizes transmission.c uses.
+
+#define PAYLOAD_EQ(build, size, golden)                                       \
+    do {                                                                     \
+        char out_[size];                                                     \
+        build;                                                               \
+        EXPECT_STREQ(out_, golden);                                          \
+    } while (0)
+
+static int test_payload_full_matches_v2850(void) {
+    tx_context_t c = payload_ctx(PAYLOAD_FULL);
+    PAYLOAD_EQ(tx_build_madavi_body(&c, out_, sizeof out_), 1280, GOLDEN_FULL_MADAVI);
+    PAYLOAD_EQ(tx_build_sensorc_geiger_body(&c, out_, sizeof out_), 600, GOLDEN_FULL_SC_GEIGER);
+    PAYLOAD_EQ(tx_build_sensorc_bme_body(&c, out_, sizeof out_), 600, GOLDEN_FULL_SC_BME);
+    PAYLOAD_EQ(tx_build_sensorc_pm_body(&c, out_, sizeof out_), 600, GOLDEN_FULL_SC_PM);
+    PAYLOAD_EQ(tx_build_sensorc_noise_body(&c, out_, sizeof out_), 600, GOLDEN_FULL_SC_NOISE);
+    PAYLOAD_EQ(tx_build_luftdaten_body(&c, out_, sizeof out_, false), 1600, GOLDEN_FULL_OSM);
+    PAYLOAD_EQ(tx_build_luftdaten_body(&c, out_, sizeof out_, true), 1700, GOLDEN_FULL_AQI);
+    PAYLOAD_EQ(tx_build_radmon_url(&c, out_, sizeof out_), 512, GOLDEN_FULL_RADMON);
+    PAYLOAD_EQ(tx_build_gmc_url(&c, out_, sizeof out_), 320, GOLDEN_FULL_GMC);
+    PAYLOAD_EQ(tx_build_thingspeak_url(&c, out_, sizeof out_), 384, GOLDEN_FULL_THINGSPEAK);
+    PAYLOAD_EQ(tx_build_thingspeak_pm_url(&c, out_, sizeof out_), 384, GOLDEN_FULL_THINGSPEAK_PM);
+    return 1;
+}
+
+static int test_payload_env_only_matches_v2850(void) {
+    tx_context_t c = payload_ctx(PAYLOAD_ENV_ONLY);
+    PAYLOAD_EQ(tx_build_madavi_body(&c, out_, sizeof out_), 1280, GOLDEN_ENV_ONLY_MADAVI);
+    PAYLOAD_EQ(tx_build_sensorc_bme_body(&c, out_, sizeof out_), 600, GOLDEN_ENV_ONLY_SC_BME);
+    PAYLOAD_EQ(tx_build_luftdaten_body(&c, out_, sizeof out_, false), 1600, GOLDEN_ENV_ONLY_OSM);
+    PAYLOAD_EQ(tx_build_luftdaten_body(&c, out_, sizeof out_, true), 1700, GOLDEN_ENV_ONLY_AQI);
+    PAYLOAD_EQ(tx_build_thingspeak_url(&c, out_, sizeof out_), 384, GOLDEN_ENV_ONLY_THINGSPEAK);
+    return 1;
+}
+
+static int test_payload_counts_only_matches_v2850(void) {
+    tx_context_t c = payload_ctx(PAYLOAD_COUNTS_ONLY);
+    PAYLOAD_EQ(tx_build_madavi_body(&c, out_, sizeof out_), 1280, GOLDEN_COUNTS_ONLY_MADAVI);
+    PAYLOAD_EQ(tx_build_sensorc_geiger_body(&c, out_, sizeof out_), 600, GOLDEN_COUNTS_ONLY_SC_GEIGER);
+    PAYLOAD_EQ(tx_build_luftdaten_body(&c, out_, sizeof out_, false), 1600, GOLDEN_COUNTS_ONLY_OSM);
+    PAYLOAD_EQ(tx_build_luftdaten_body(&c, out_, sizeof out_, true), 1700, GOLDEN_COUNTS_ONLY_AQI);
+    PAYLOAD_EQ(tx_build_radmon_url(&c, out_, sizeof out_), 512, GOLDEN_COUNTS_ONLY_RADMON);
+    PAYLOAD_EQ(tx_build_gmc_url(&c, out_, sizeof out_), 320, GOLDEN_COUNTS_ONLY_GMC);
+    PAYLOAD_EQ(tx_build_thingspeak_url(&c, out_, sizeof out_), 384, GOLDEN_COUNTS_ONLY_THINGSPEAK);
+    return 1;
+}
+
+// A value the node did not measure is left out, never sent as 0. Each context is
+// the full fixture with one or two values taken away.
+static tx_context_t payload_ctx_with(bool t, bool h, bool p) {
+    tx_context_t c = payload_ctx(PAYLOAD_FULL);
+    c.have_t = t;  if (!t) c.bme_temperature_c = 0;
+    c.have_h = h;  if (!h) c.bme_humidity_pct  = 0;
+    c.have_p = p;  if (!p) c.bme_pressure_pa   = 0;
+    return c;
+}
+
+#define HAS(s, part)    EXPECT_TRUE(strstr((s), (part)) != NULL)
+#define HAS_NO(s, part) EXPECT_TRUE(strstr((s), (part)) == NULL)
+
+static int test_payload_sensorc_no_pressure(void) {
+    tx_context_t c = payload_ctx_with(true, true, false);
+    char b[600];
+    tx_build_sensorc_bme_body(&c, b, sizeof b);
+    HAS(b, "\"temperature\", \"value\": \"21.37\"");
+    HAS(b, "\"humidity\", \"value\": \"48.62\"");
+    HAS_NO(b, "pressure");   // neither the value nor pressure_sealevel
+    HAS_NO(b, "altitude");   // only useful together with the sea-level pressure
+    return 1;
+}
+
+static int test_payload_sensorc_no_humidity(void) {
+    tx_context_t c = payload_ctx_with(true, false, true);
+    char b[600];
+    tx_build_sensorc_bme_body(&c, b, sizeof b);
+    HAS(b, "\"temperature\"");
+    HAS(b, "\"pressure\", \"value\": \"100873.25\"");
+    HAS(b, "\"pressure_sealevel\", \"value\": \"101474.59\"");
+    HAS_NO(b, "humidity");
+    return 1;
+}
+
+static int test_payload_luftdaten_no_pressure(void) {
+    tx_context_t c = payload_ctx_with(true, true, false);
+    char b[1700];
+    for (int aqi = 0; aqi <= 1; aqi++) {
+        tx_build_luftdaten_body(&c, b, sizeof b, aqi);
+        HAS(b, "\"BME280_temperature\"");
+        HAS(b, "\"BME280_humidity\"");
+        HAS_NO(b, "pressure");   // BME280_pressure and aqi.eco's BMP_pressure
+    }
+    HAS(b, "\"SHT3X_humidity\"");
+    return 1;
+}
+
+static int test_payload_luftdaten_no_humidity(void) {
+    tx_context_t c = payload_ctx_with(true, false, true);
+    char b[1700];
+    for (int aqi = 0; aqi <= 1; aqi++) {
+        tx_build_luftdaten_body(&c, b, sizeof b, aqi);
+        HAS(b, "\"BME280_temperature\"");
+        HAS(b, "\"BME280_pressure\"");
+        HAS_NO(b, "humidity");   // BME280_humidity and aqi.eco's SHT3X_humidity
+    }
+    HAS(b, "\"SHT3X_temperature\"");
+    HAS(b, "\"BMP_pressure\"");
+    return 1;
+}
+
+static int test_payload_madavi_no_humidity(void) {
+    tx_context_t c = payload_ctx_with(true, false, true);
+    char b[1280];
+    tx_build_madavi_body(&c, b, sizeof b);
+    HAS(b, "\"BME280_temperature\"");
+    HAS(b, "\"BME280_pressure\"");
+    HAS_NO(b, "humidity");
+    return 1;
+}
+
+static int test_payload_madavi_no_pressure(void) {
+    tx_context_t c = payload_ctx_with(true, true, false);
+    char b[1280];
+    tx_build_madavi_body(&c, b, sizeof b);
+    HAS(b, "\"temperature\", \"value\": \"21.37\"");   // no prefix: Madavi's DHT graph
+    HAS(b, "\"humidity\", \"value\": \"48.62\"");
+    HAS_NO(b, "BME280_");
+    HAS_NO(b, "pressure");
+    return 1;
+}
+
+static int test_payload_thingspeak_missing(void) {
+    char u[384];
+    for (int pm = 0; pm <= 1; pm++) {
+        void (*build)(const tx_context_t *, char *, size_t) =
+            pm ? tx_build_thingspeak_pm_url : tx_build_thingspeak_url;
+        tx_context_t c = payload_ctx_with(true, true, false);
+        build(&c, u, sizeof u);
+        HAS(u, "&field1=");  HAS(u, "&field5=21.37");  HAS(u, "&field6=48.62");  HAS_NO(u, "field7");
+        c = payload_ctx_with(true, false, true);
+        build(&c, u, sizeof u);
+        HAS(u, "&field5=21.37");  HAS_NO(u, "field6");  HAS(u, "&field7=1008.7");
+    }
+    return 1;
+}
+
+// No sensor the firmware knows gives only T or only P, but a future one may.
+static int test_payload_single_value(void) {
+    char b[1700];
+    tx_context_t c = payload_ctx_with(true, false, false);
+    tx_build_sensorc_bme_body(&c, b, sizeof b);
+    HAS(b, "\"temperature\"");  HAS_NO(b, "humidity");  HAS_NO(b, "pressure");
+    tx_build_madavi_body(&c, b, sizeof b);
+    HAS(b, "\"temperature\"");  HAS_NO(b, "humidity");  HAS_NO(b, "pressure");
+    c = payload_ctx_with(false, false, true);
+    tx_build_sensorc_bme_body(&c, b, sizeof b);
+    HAS(b, "\"pressure\"");  HAS_NO(b, "temperature");  HAS_NO(b, "humidity");
+    tx_build_madavi_body(&c, b, sizeof b);
+    HAS(b, "\"BME280_pressure\"");  HAS_NO(b, "temperature");  HAS_NO(b, "humidity");
+    tx_build_thingspeak_url(&c, b, 384);
+    HAS_NO(b, "field5");  HAS_NO(b, "field6");  HAS(b, "&field7=1008.7");
+    return 1;
+}
+
+// Commas exactly between the entries, whatever is missing.
+static int payload_list_ok(const char *b) {
+    EXPECT_TRUE(strstr(b, "[\n  {") != NULL);
+    EXPECT_TRUE(strstr(b, ",\n,") == NULL);
+    EXPECT_TRUE(strstr(b, ",\n ]") == NULL);
+    EXPECT_TRUE(strstr(b, "}\n  {") == NULL);
+    EXPECT_TRUE(strstr(b, "}\n ]\n}") != NULL);
+    return 1;
+}
+
+static int test_payload_missing_is_valid_json(void) {
+    char b[1700];
+    for (int m = 1; m < 8; m++) {   // every combination with at least one value
+        for (int full = 0; full <= 1; full++) {
+            tx_context_t c = payload_ctx_with(m & 1, m & 2, m & 4);
+            if (!full) c.tube_enabled = c.pm_valid = c.noise_valid = false;
+            tx_build_sensorc_bme_body(&c, b, 600);          if (!payload_list_ok(b)) return 0;
+            tx_build_madavi_body(&c, b, 1280);              if (!payload_list_ok(b)) return 0;
+            tx_build_luftdaten_body(&c, b, 1600, false);    if (!payload_list_ok(b)) return 0;
+            tx_build_luftdaten_body(&c, b, 1700, true);     if (!payload_list_ok(b)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_lw_port2_allowed_rule(void) {
+    //                           have: t      h      p      fitted: h  p
+    EXPECT_TRUE( lw_port2_allowed(true,  true,  true,  true,  true));
+    EXPECT_TRUE( lw_port2_allowed(true,  true,  false, true,  false));   // T/H sensor only
+    EXPECT_TRUE( lw_port2_allowed(true,  false, true,  false, true));    // T/P sensor only
+    EXPECT_TRUE( lw_port2_allowed(true,  false, false, false, false));   // T only
+    EXPECT_TRUE(!lw_port2_allowed(true,  true,  false, true,  true));    // pressure failed
+    EXPECT_TRUE(!lw_port2_allowed(true,  false, true,  true,  true));    // humidity failed
+    EXPECT_TRUE(!lw_port2_allowed(false, true,  true,  true,  true));    // 0 would read as 0 degrees
+    EXPECT_TRUE(!lw_port2_allowed(false, false, true,  false, true));    // P only
+    EXPECT_TRUE(!lw_port2_allowed(false, false, false, true,  true));
+    return 1;
+}
+
+// A text that does not fit is cut off, and nothing is written behind the buffer.
+static int test_payload_small_buffer_is_safe(void) {
+    enum { CAP = 64, GUARD = 64 };
+    const tx_context_t c = payload_ctx(PAYLOAD_FULL);
+    for (int which = 0; which < 4; which++) {
+        char buf[CAP + GUARD];
+        memset(buf, '#', sizeof(buf));
+        switch (which) {
+            case 0:  tx_build_madavi_body(&c, buf, CAP); break;
+            case 1:  tx_build_luftdaten_body(&c, buf, CAP, false); break;
+            case 2:  tx_build_sensorc_bme_body(&c, buf, CAP); break;
+            default: tx_build_thingspeak_url(&c, buf, CAP); break;
+        }
+        EXPECT_TRUE(memchr(buf, '\0', CAP) != NULL);
+        for (int i = CAP; i < CAP + GUARD; i++) EXPECT_INT(buf[i], '#');
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc > 2) {
         printf("usage: %s [test-name-substring]\n", argv[0]);
@@ -7508,6 +7735,20 @@ int main(int argc, char **argv) {
     RUN(test_relp_connected_reports_backlog_at_connect);
     RUN(test_relp_connection_drop_during_drain_delivers);
     RUN(test_relp_idle_serverclose_split_across_reads_counted);
+    RUN(test_payload_full_matches_v2850);
+    RUN(test_payload_env_only_matches_v2850);
+    RUN(test_payload_counts_only_matches_v2850);
+    RUN(test_payload_sensorc_no_pressure);
+    RUN(test_payload_sensorc_no_humidity);
+    RUN(test_payload_luftdaten_no_pressure);
+    RUN(test_payload_luftdaten_no_humidity);
+    RUN(test_payload_madavi_no_humidity);
+    RUN(test_payload_madavi_no_pressure);
+    RUN(test_payload_thingspeak_missing);
+    RUN(test_payload_single_value);
+    RUN(test_payload_missing_is_valid_json);
+    RUN(test_payload_small_buffer_is_safe);
+    RUN(test_lw_port2_allowed_rule);
 
     printf("\n");
     if (g_ran == 0) {

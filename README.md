@@ -111,8 +111,8 @@ All **nine** targets are fully optional and independently configurable. Each has
 | **openSenseMap** | `ingress.opensensemap.org/boxes/<BOX_ID>/data?luftdaten=1` (HTTPS) | Box ID in URL + optional raw access token (no `Bearer ` prefix) | Combined Luftdaten body |
 | **aqi.eco** | `api.aqi.eco/update/<TOKEN>` (HTTPS) | token in URL | Combined Luftdaten body with `esp8266id` field |
 | **GMCMap** | `gmcmap.com/log2.asp` (HTTP only) | Account ID + Geiger counter ID in URL | Radiation CPM + ACPM (5-min rolling average). Skipped when tube disabled. |
-| **ThingSpeak** | `api.thingspeak.com/update` (HTTP / HTTPS) | Write API key | field1=CPM, field2=µSv/h, field3=cpm5, field4=cpm15, field5–7=T/H/P. Skipped when tube disabled. |
-| **ThingSpeak PM** | `api.thingspeak.com/update` (HTTP / HTTPS) | Separate write API key | field1–4=PM1/PM2.5/PM4/PM10, field5–7=T/H/P, field8=typical particle size. Skipped when no PM sensor. |
+| **ThingSpeak** | `api.thingspeak.com/update` (HTTP / HTTPS) | Write API key | field1=CPM, field2=µSv/h, field3=cpm5, field4=cpm15, field5–7=T/H/P (each only if measured). Skipped when tube disabled. |
+| **ThingSpeak PM** | `api.thingspeak.com/update` (HTTP / HTTPS) | Separate write API key | field1–4=PM1/PM2.5/PM4/PM10, field5–7=T/H/P (each only if measured), field8=typical particle size. Skipped when no PM sensor. |
 | **openSenseMap STAGING** | `upload.staging.opensensemap.org/boxes/<BOX_ID>/data?luftdaten=1` (HTTPS only) | Independent Box ID + access token | Same Luftdaten body as production OSM — lets a node mirror to prod + staging simultaneously. |
 
 Each target shows live per-target stats on `/status` — attempted / succeeded counters, last HTTP status, last attempt time, current breaker state.
@@ -258,6 +258,7 @@ main/                       firmware C sources
   config_page.c             the /config page, sent section by section
   page_out.c                buffered page writer behind it (pure, host-tested)
   transmission.c            upload pipeline: Madavi / SC / Radmon / OSM / aqi / GMC / ThingSpeak
+  tx_payload.c              their upload bodies and GET URLs (pure, host-tested)
   mqtt.c / mqtt_discovery.c MQTT 3.1.1 publish + HA Discovery
   syslog.c                  RFC 5424 syslog client (UDP; routes to RELP when chosen)
   syslog_frame.c            RFC 5424 frame of one log line (shared by UDP and RELP)

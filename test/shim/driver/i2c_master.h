@@ -7,5 +7,4 @@
  */
 #pragma once
 
-typedef struct i2c_master_bus_t *i2c_master_bus_handle_t;
-typedef struct i2c_master_dev_t *i2c_master_dev_handle_t;
+#include "driver/i2c_types.h"   // the handle types, as in ESP-IDF

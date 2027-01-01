@@ -118,15 +118,16 @@ bool main_services_suspended(void);
 /** @brief V2.4.24: mark the start of an OTA receive-and-write window.
  *
  *  Called by `/update`'s POST handler immediately after auth/CSRF pass,
- *  cleared by `main_ota_end()` before returning. While the flag is set,
+ *  cleared by `main_ota_end()` when the update failed. While the flag is set,
  *  the main loop's scheduled TX cycle is skipped — frees the WiFi link
  *  for the OTA upload, which is otherwise sharing airtime with
  *  Madavi / sensor.community / Radmon HTTPS POSTs every 2 minutes.
  *
  *  Unlike `main_suspend_services` this flag is NOT sticky — it's
- *  explicitly cleared on every return path of update_post (success and
- *  failure). A failed OTA leaves the sensor functional; TX resumes
- *  immediately on the next main-loop tick after the OTA gives up.
+ *  explicitly cleared on every failure path of update_post. A failed OTA
+ *  leaves the sensor functional; TX resumes immediately on the next
+ *  main-loop tick after the OTA gives up. After a successful one it stays
+ *  set until the reboot (V2.8.51).
  *
  *  Discovered as a cause of slow / failing OTAs on marginal WiFi after
  *  the 2026-05-22 failed-update log review on a V2.4.22 FeatherS3-D —
@@ -141,11 +142,14 @@ bool main_services_suspended(void);
  *  and the worker's "mark busy, then read flag" can't both miss each other.
  *  V2.8.38: log_ftp_loop() reads it the same way (publish s_ftps_busy, then
  *  read the flag), and the OTA prep also waits while log_ftp_is_busy().
+ *  V2.8.51: so does the LoRaWAN worker (exchange_begin() in lorawan.cpp,
+ *  lorawan_wait_quiet()).
  */
 void main_ota_begin(void);
 
 /** @brief Pair with `main_ota_begin()` — clears the OTA-in-progress flag.
- *  Call before every return path in the OTA POST handler. */
+ *  Call it on every failure path of the OTA POST handler, not after a
+ *  successful update: the reboot follows, and nothing new should start. */
 void main_ota_end(void);
 
 /** @brief Read the V2.4.24 OTA-in-progress flag. */

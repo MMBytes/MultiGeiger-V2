@@ -8,10 +8,10 @@
  *  publishes the "online" availability message on each (re)connect.
  *
  *  Per `mqtt.h` the contract is non-blocking publish — if the broker
- *  isn't currently connected, `esp_mqtt_client_publish` returns -1 and we
- *  silently drop the message (with a debug log) rather than block the
- *  main task waiting for reconnect. Next TX cycle (~150 s later) tries
- *  again with a fresh sample.
+ *  isn't currently connected, we silently drop the message (with a debug
+ *  log) rather than block the main task waiting for reconnect. Next TX
+ *  cycle (~150 s later) tries again with a fresh sample. While connected
+ *  the message is queued and the MQTT task sends it (V2.8.51).
  *
  *  Why no cJSON: the state payload is hand-rolled snprintf because the
  *  whole project deliberately avoids cJSON to keep flash use down — see
@@ -55,6 +55,11 @@
 #include "version.h"
 
 static const char *TAG = "mqtt";
+
+// Longest wait in mqtt_stop() for queued messages to go out. The MQTT task
+// looks at its queue at least once a second (esp-mqtt's
+// MQTT_POLL_READ_TIMEOUT_MS), plus some time for the write itself.
+#define MQTT_STOP_FLUSH_MS 1500
 
 // --- Module state -----------------------------------------------------------
 //
@@ -112,7 +117,7 @@ static bool s_ftp_enabled  = false;
 // Future-V2.4.23: serialises s_client lifecycle against publish_state.
 //
 // The race: mqtt_publish_state() reads s_client, checks non-NULL + connected,
-// then calls esp_mqtt_client_publish(s_client, ...). If mqtt_stop() runs on
+// then calls esp_mqtt_client_enqueue(s_client, ...). If mqtt_stop() runs on
 // another task (httpd, during OTA teardown) between the check and the use,
 // it calls esp_mqtt_client_destroy(s_client) and sets s_client=NULL — the
 // publish then dereferences a destroyed handle (use-after-free). In practice
@@ -534,18 +539,15 @@ void mqtt_publish_state(const main_status_t *st,
                         bool noise_valid, const noise_sample_t *noise,
                         bool nox_valid, int32_t nox_index) {
     // Hold s_state_mux from the s_client check all the way through the
-    // esp_mqtt_client_publish call. Keeps mqtt_stop() (called by OTA
+    // esp_mqtt_client_enqueue call. Keeps mqtt_stop() (called by OTA
     // teardown on the httpd task) from destroying the handle between
     // our NULL-check and the publish — the original TOCTOU described
     // in the V2.4.22 audit.
-    // V2.8.5 correction: esp_mqtt_client_publish is NOT a pure enqueue. Its
-    // header (mqtt_client.h) says it "might block for several seconds" —
-    // it writes on the caller's task, bounded by the network timeout
-    // (~10 s). On a half-open broker link this call can therefore stall the
-    // main task, and anyone waiting on s_state_mux (mqtt_stop on the httpd
-    // task), for up to that long. Accepted: keepalive detects the dead link
-    // within a cycle or two and the stall is bounded. The non-blocking
-    // alternative is esp_mqtt_client_enqueue(); not adopted (review 1.3).
+    // V2.8.51: enqueue, not publish. esp_mqtt_client_publish() writes to the
+    // network on the caller's task and can block it for the network timeout
+    // (~10 s) when the broker link is half-open. esp_mqtt_client_enqueue()
+    // only copies the message into the outbox, and the MQTT task sends it
+    // within about a second.
     if (s_state_mux) xSemaphoreTake(s_state_mux, portMAX_DELAY);
     if (!s_client || !s_connected) {
         ESP_LOGD(TAG, "publish skipped (client=%p connected=%d)",
@@ -772,8 +774,10 @@ void mqtt_publish_state(const main_status_t *st,
     APPEND("}");
 #undef APPEND
 
-    int msg_id = esp_mqtt_client_publish(s_client, s_topic_state,
-                                         buf, n, /*qos*/ 0, /*retain*/ 0);
+    // store=true: a QoS 0 message is refused without it. msg_id -2 = outbox
+    // full. "publish ok" below means queued while connected.
+    int msg_id = esp_mqtt_client_enqueue(s_client, s_topic_state,
+                                         buf, n, /*qos*/ 0, /*retain*/ 0, /*store*/ true);
     if (msg_id < 0) {
         ESP_LOGW(TAG, "publish failed (msg_id=%d, bytes=%d)", msg_id, n);
     } else {
@@ -881,6 +885,13 @@ void mqtt_stop(void) {
         return;
     }
     ESP_LOGI(TAG, "stopping client to free TLS state");
+    // V2.8.51: let the MQTT task send what is still queued. An FTP log upload
+    // can stop the client right after this cycle's values were queued, and
+    // destroying the client drops its queue.
+    for (int waited_ms = 0; waited_ms < MQTT_STOP_FLUSH_MS && s_connected &&
+                            esp_mqtt_client_get_outbox_size(s_client) > 0; waited_ms += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));   // 1 tick at 100 Hz
+    }
     // esp_mqtt_client_stop sends a graceful DISCONNECT to the broker and
     // joins the internal task. esp_mqtt_client_destroy frees the mbedTLS
     // session, allocators, and the client struct itself.

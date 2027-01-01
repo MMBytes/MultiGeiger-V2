@@ -67,6 +67,7 @@ void mqtt_init(const config_t *cfg, const char *chip_id);
  *  main_suspend_services(), which it does before calling this. On a
  *  successful OTA the device reboots; on a failed one MQTT stays off until
  *  a reboot or a successful retry (the OTA error response says so).
+ *  Waits up to 1.5 s for queued messages to go out (V2.8.51).
  */
 void mqtt_stop(void);
 
@@ -108,7 +109,7 @@ const char *mqtt_config_error(void);
 
 /** @brief Publish one snapshot of sensor state to `<prefix>/<chip>/state`.
  *
- *  Called from `do_tx_cycle()` in main.c after `tx_transmit()`. Builds a
+ *  Called from `do_tx_cycle()` in main.c before `tx_transmit()`. Builds a
  *  JSON object inline from the supplied sensor samples + main_status. No-op
  *  if MQTT is disabled or the broker isn't currently connected.
  *

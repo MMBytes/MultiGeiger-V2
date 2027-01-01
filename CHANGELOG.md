@@ -9,6 +9,43 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.51 — A missing sensor value is left out instead of sent as 0
+
+For all boards. No change to the settings. Uploads in which temperature,
+humidity and pressure were all measured are the same as before.
+
+1. **A value that was not measured is no longer sent as 0.** If one sensor did
+   not answer, or a node has no sensor for pressure or humidity, the uploads to
+   sensor.community, openSenseMap, aqi.eco and ThingSpeak contained 0 for it.
+   Now they contain only the values that were measured. Madavi already left out
+   a missing pressure; it now also leaves out a missing humidity on a node that
+   measures pressure.
+2. **LoRaWAN: no message with a wrong 0 when a sensor fails.** The message with
+   temperature, humidity and pressure has a fixed length, so a value cannot be
+   left out. If a sensor of the node does not answer, the node now waits for the
+   next complete reading, and the log says which value is missing. The message
+   with the counts is sent as before. A node that has no pressure or humidity
+   sensor keeps sending, with 0 in that place.
+   `docs/ttn_payload_formatter.js` no longer shows such a 0 as a value; please
+   copy the new version into the TTN console. Services that decode the message
+   themselves may still pass the 0 on.
+3. **A slow MQTT connection no longer holds up the node.** Until now the node
+   waited until the network had taken the MQTT message, up to about 10 seconds
+   with a bad connection. The message now goes into a queue and is sent in the
+   background, usually within a second. The log line `publish ok` therefore
+   means that the message is in the queue.
+4. **LoRaWAN goes on after a failed firmware update.** LoRaWAN is paused during
+   an update, and after a failed one it stayed off until the node was restarted.
+   It now goes on as soon as the update has ended, like the WiFi uploads; the log
+   shows `the firmware update ended without a restart — LoRaWAN goes on` if a
+   message had to wait. MQTT, the FTP log upload, the pulse tick and the pulse
+   width filter still stay off until a restart or a successful update.
+5. **A second update right after a successful one is refused.** Until the node
+   has restarted, `/update` answers `409` and asks to try again in a minute or
+   two. Before, the second upload could erase the new firmware again.
+
+---
+
 ## V2.8.50 — The WiFi reconnect timer starts only when it is needed
 
 For boards with PSRAM (all except the Heltec WiFi LoRa 32 V2). No change in how

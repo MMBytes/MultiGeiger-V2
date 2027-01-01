@@ -186,6 +186,9 @@ static inline void lw_build_port1(uint8_t out[10], uint32_t gm_counts, uint32_t 
  *  Every physical value keeps the V1.9 bytes; only non-physical ones change
  *  from wrap-around to saturation (e.g. humidity 130 % was 0x04, now 0xFF).
  *
+ *  V2.8.51: a node without a humidity or pressure sensor sends 0 in that
+ *  place (the frame has no "missing"); see lw_port2_allowed().
+ *
  *  @return false (leaving *out untouched) if @p out is NULL or any input is
  *          not a finite number.
  */

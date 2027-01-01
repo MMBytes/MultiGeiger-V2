@@ -1,13 +1,14 @@
 /** @file
- *  @brief Upload payloads exactly as firmware V2.8.50 built them, plus the
- *         input they were built from (V2.8.51).
+ *  @brief The expected upload payloads, plus the input they are built from
+ *         (V2.8.51).
  *
  *  Most receiving servers answer 200/201 even when a field is misnamed or
  *  missing, so a wrong payload is not visible in the log. These texts were
  *  recorded by running the V2.8.50 builders, before they moved to
  *  main/tx_payload.c. Only change a text here when the payload is MEANT to
- *  change. The fixture avoids values that end in x.xx5: C libraries round
- *  those differently.
+ *  change. V2.8.52 changed the CPM and dose values only: CPM is rounded and the
+ *  dose comes from counts and time. The fixture avoids values that end in
+ *  x.xx5: C libraries round those differently.
  */
 #pragma once
 
@@ -32,7 +33,8 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
         c.tube_enabled = true;
         c.hv_pulses = 12;
         c.gm_counts = 237;
-        c.cpm = 94;  c.cpm5 = 95;  c.cpm15 = 93;  c.roll_valid = true;
+        // 237 counts in 150 s = 94.8. Three different values, so a swapped field shows.
+        c.cpm = 95;  c.cpm5 = 97;  c.cpm15 = 93;  c.roll_valid = true;
         c.min_micro = 412;  c.max_micro = 2871034;
     }
     if (kind != PAYLOAD_COUNTS_ONLY) {
@@ -103,11 +105,11 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
     "{\n" \
     " \"software_version\": \"V2.8.50\",\n" \
     " \"sensordatavalues\": [\n" \
-    "  {\"value_type\": \"counts_per_minute\", \"value\": \"94\"},\n" \
+    "  {\"value_type\": \"counts_per_minute\", \"value\": \"95\"},\n" \
     "  {\"value_type\": \"hv_pulses\", \"value\": \"12\"},\n" \
     "  {\"value_type\": \"counts\", \"value\": \"237\"},\n" \
     "  {\"value_type\": \"sample_time_ms\", \"value\": \"150000\"},\n" \
-    "  {\"value_type\": \"radiation_msi\", \"value\": \"0.000128\"}\n" \
+    "  {\"value_type\": \"radiation_msi\", \"value\": \"0.000129\"}\n" \
     " ]\n" \
     "}"
 
@@ -154,11 +156,11 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
     "{\n" \
     " \"software_version\": \"V2.8.50\",\n" \
     " \"sensordatavalues\": [\n" \
-    "  {\"value_type\": \"Si22G_counts_per_minute\", \"value\": \"94\"},\n" \
+    "  {\"value_type\": \"Si22G_counts_per_minute\", \"value\": \"95\"},\n" \
     "  {\"value_type\": \"Si22G_hv_pulses\", \"value\": \"12\"},\n" \
     "  {\"value_type\": \"Si22G_counts\", \"value\": \"237\"},\n" \
     "  {\"value_type\": \"Si22G_sample_time_ms\", \"value\": \"150000\"},\n" \
-    "  {\"value_type\": \"Si22G_radiation_msi\", \"value\": \"0.000128\"},\n" \
+    "  {\"value_type\": \"Si22G_radiation_msi\", \"value\": \"0.000129\"},\n" \
     "  {\"value_type\": \"samples\", \"value\": \"237\"},\n" \
     "  {\"value_type\": \"min_micro\", \"value\": \"412\"},\n" \
     "  {\"value_type\": \"max_micro\", \"value\": \"2871034\"},\n" \
@@ -208,13 +210,13 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
     "}"
 
 #define GOLDEN_FULL_RADMON \
-    "https://radmon.example/r.php?function=submit&user=user%20%26%2B1&password=p%25w%26d%2B%20x&value=94&unit=CPM"
+    "https://radmon.example/r.php?function=submit&user=user%20%26%2B1&password=p%25w%26d%2B%20x&value=95&unit=CPM"
 
 #define GOLDEN_FULL_GMC \
-    "http://gmc.example/log2.asp?AID=12%20%2634&GID=56%2B7%258&CPM=94&ACPM=95&uSV=0.1276"
+    "http://gmc.example/log2.asp?AID=12%20%2634&GID=56%2B7%258&CPM=95&ACPM=97&uSV=0.1287"
 
 #define GOLDEN_FULL_THINGSPEAK \
-    "https://ts.example/update?api_key=KEY%26A%2BB%25C%20D&field1=94&field2=0.1276&field3=95&field4=93&field5=21.37&field6=48.62&field7=1008.7"
+    "https://ts.example/update?api_key=KEY%26A%2BB%25C%20D&field1=95&field2=0.1287&field3=97&field4=93&field5=21.37&field6=48.62&field7=1008.7"
 
 #define GOLDEN_FULL_THINGSPEAK_PM \
     "https://ts.example/update?api_key=PM%26A%2BB%25C%20D&field1=1.11&field2=2.22&field3=3.33&field4=4.44&field8=0.51&field5=21.37&field6=48.62&field7=1008.7"
@@ -284,11 +286,11 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
     "{\n" \
     " \"software_version\": \"V2.8.50\",\n" \
     " \"sensordatavalues\": [\n" \
-    "  {\"value_type\": \"counts_per_minute\", \"value\": \"94\"},\n" \
+    "  {\"value_type\": \"counts_per_minute\", \"value\": \"95\"},\n" \
     "  {\"value_type\": \"hv_pulses\", \"value\": \"12\"},\n" \
     "  {\"value_type\": \"counts\", \"value\": \"237\"},\n" \
     "  {\"value_type\": \"sample_time_ms\", \"value\": \"150000\"},\n" \
-    "  {\"value_type\": \"radiation_msi\", \"value\": \"0.000128\"}\n" \
+    "  {\"value_type\": \"radiation_msi\", \"value\": \"0.000129\"}\n" \
     " ]\n" \
     "}"
 
@@ -296,11 +298,11 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
     "{\n" \
     " \"software_version\": \"V2.8.50\",\n" \
     " \"sensordatavalues\": [\n" \
-    "  {\"value_type\": \"Si22G_counts_per_minute\", \"value\": \"94\"},\n" \
+    "  {\"value_type\": \"Si22G_counts_per_minute\", \"value\": \"95\"},\n" \
     "  {\"value_type\": \"Si22G_hv_pulses\", \"value\": \"12\"},\n" \
     "  {\"value_type\": \"Si22G_counts\", \"value\": \"237\"},\n" \
     "  {\"value_type\": \"Si22G_sample_time_ms\", \"value\": \"150000\"},\n" \
-    "  {\"value_type\": \"Si22G_radiation_msi\", \"value\": \"0.000128\"},\n" \
+    "  {\"value_type\": \"Si22G_radiation_msi\", \"value\": \"0.000129\"},\n" \
     "  {\"value_type\": \"samples\", \"value\": \"237\"},\n" \
     "  {\"value_type\": \"min_micro\", \"value\": \"412\"},\n" \
     "  {\"value_type\": \"max_micro\", \"value\": \"2871034\"},\n" \
@@ -318,10 +320,10 @@ static inline tx_context_t payload_ctx(payload_kind_t kind) {
     "}"
 
 #define GOLDEN_COUNTS_ONLY_RADMON \
-    "http://radmon.example/r.php?function=submit&user=user%20%26%2B1&password=p%25w%26d%2B%20x&value=94&unit=CPM"
+    "http://radmon.example/r.php?function=submit&user=user%20%26%2B1&password=p%25w%26d%2B%20x&value=95&unit=CPM"
 
 #define GOLDEN_COUNTS_ONLY_GMC \
-    "http://gmc.example/log2.asp?AID=12%20%2634&GID=56%2B7%258&CPM=94&ACPM=95&uSV=0.1276"
+    "http://gmc.example/log2.asp?AID=12%20%2634&GID=56%2B7%258&CPM=95&ACPM=97&uSV=0.1287"
 
 #define GOLDEN_COUNTS_ONLY_THINGSPEAK \
-    "http://ts.example/update?api_key=KEY%26A%2BB%25C%20D&field1=94&field2=0.1276&field3=95&field4=93"
+    "http://ts.example/update?api_key=KEY%26A%2BB%25C%20D&field1=95&field2=0.1287&field3=97&field4=93"

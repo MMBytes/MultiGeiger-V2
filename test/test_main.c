@@ -70,7 +70,8 @@
 #include "relp_session.h"     // V2.8.42: RELP session, backoff, drain
 #include "wifi_outage.h"      // V2.8.49: what to log during a WiFi outage
 #include "tx_payload.h"       // V2.8.51: upload bodies and URLs
-#include "golden_payloads.h"  // V2.8.51: their texts as V2.8.50 sent them
+#include "golden_payloads.h"  // V2.8.51: the texts they must produce
+#include "tube_types.h"       // V2.8.52: counts_to_usvph
 
 static int g_failures = 0;
 
@@ -653,6 +654,29 @@ static int test_clamp_u32_above_max_saturates(void) {
     EXPECT_INT(clamp_u32((uint64_t)UINT32_MAX + 1), UINT32_MAX);
     EXPECT_INT(clamp_u32((uint64_t)UINT32_MAX + 1000000), UINT32_MAX);
     EXPECT_INT(clamp_u32(0xFFFFFFFFFFFFFFFFull), UINT32_MAX);
+    return 1;
+}
+
+// ----------------------------------------------------------------------------
+// counts_to_cpm / counts_to_usvph  (V2.8.52)
+// ----------------------------------------------------------------------------
+
+static int test_counts_to_cpm(void) {
+    EXPECT_INT(counts_to_cpm(384, 240090), 96);          // 95.96; was cut off to 95
+    EXPECT_INT(counts_to_cpm(237, 150000), 95);          // 94.8
+    EXPECT_INT(counts_to_cpm(1, 120000), 1);             // exactly 0.5 goes up
+    EXPECT_INT(counts_to_cpm(1, 150000), 0);             // 0.4
+    EXPECT_INT(counts_to_cpm(5, 0), 0);                  // no time yet: no division
+    EXPECT_INT(counts_to_cpm(100000, 60000), 100000);    // 6e9 needs 64 bits
+    EXPECT_INT(counts_to_cpm(UINT32_MAX, 1), UINT32_MAX);   // saturates
+    return 1;
+}
+
+static int test_counts_to_usvph(void) {
+    EXPECT_TRUE(fabsf(counts_to_usvph(237, 150000, TUBE_TYPE_SI22G) - 0.12867f) < 1e-4f);
+    EXPECT_TRUE(counts_to_usvph(1, 150000, TUBE_TYPE_SI22G) > 0.0f);   // 0.4 CPM still has a dose
+    EXPECT_TRUE(counts_to_usvph(237, 150000, TUBE_TYPE_UNKNOWN) <= 0.0f);
+    EXPECT_TRUE(counts_to_usvph(5, 0, TUBE_TYPE_SI22G) <= 0.0f);
     return 1;
 }
 
@@ -5164,8 +5188,39 @@ static int test_history_cpm5_cpm15_ramp(void) {
     hist_minute(&t, 10);
     hist_minute(&t, 21);
     history_get(&s);
-    EXPECT_INT(s.cpm5, 15);                                      // (10+21)/2, floor
-    EXPECT_INT(s.cpm15, 15);
+    EXPECT_INT(s.cpm5, 16);                                      // (10+21)/2 = 15.5, rounded
+    EXPECT_INT(s.cpm15, 16);
+    return 1;
+}
+
+static int test_history_minute_uses_real_time(void) {
+    // V2.8.52: a sample is taken at least 60 s after the last one, in practice a
+    // little later. It is the rate over that real time, not the raw count.
+    history_snapshot_t s;
+    hist_fresh();
+    history_tick(0, false);
+    g_fake_raw = 61;
+    history_tick(61000, false);
+    history_get(&s);
+    EXPECT_INT(s.cpm_now, 60);
+    g_fake_raw += 300;                    // main task held up for 3 minutes
+    history_tick(61000 + 180000, false);
+    history_get(&s);
+    EXPECT_INT(s.min_count, 2);
+    EXPECT_INT(s.cpm_now, 100);
+    return 1;
+}
+
+static int test_history_hour_mean_rounds(void) {
+    history_snapshot_t s;
+    uint32_t t = 0;
+    hist_fresh();
+    history_tick(t, false);
+    for (int m = 0; m < 59; m++) hist_minute(&t, 20);
+    hist_minute(&t, 50);
+    history_get(&s);
+    EXPECT_INT(s.hour_count, 1);
+    EXPECT_INT(s.cpm_hour[0], 21);        // 20.5, rounded
     return 1;
 }
 
@@ -5357,8 +5412,8 @@ static int test_live_ring_holds_60s_at_900ms_cadence(void) {
     // 80 calls of +10 counts every 900 ms, then 66 silent calls (59.4 s):
     // the 72-slot ring still holds the sample 60.3 s back (the second-last
     // counting call), so the window spans only the last counting call's +10
-    // and reads 9 CPM. A ring of 67 or fewer samples spans < 60 s here and
-    // would read 0.
+    // and reads 10 CPM (9.95). A ring of 67 or fewer samples spans < 60 s here
+    // and would read 0.
     uint32_t t = 0, cpm = 0;
     hist_fresh();
     history_live_cpm(t, false, &cpm);
@@ -5366,7 +5421,23 @@ static int test_live_ring_holds_60s_at_900ms_cadence(void) {
     bool ok = false;
     for (int i = 0; i < 66; i++) { t += 900u; ok = history_live_cpm(t, false, &cpm); }
     EXPECT_TRUE(ok);
-    EXPECT_INT(cpm, 9);
+    EXPECT_INT(cpm, 10);
+    return 1;
+}
+
+static int test_live_cpm_rounds(void) {
+    // One call per second up to 60 s, then one at 60.5 s: the window is 60.5 s.
+    static const struct { uint32_t counts, cpm; } k[] = { { 50, 50 },      // 49.59
+                                                          { 97, 96 } };    // 96.20
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
+        uint32_t t = 0, cpm = 0;
+        hist_fresh();
+        history_live_cpm(t, false, &cpm);
+        g_fake_raw += k[i].counts;
+        EXPECT_TRUE(live_run(&t, 60, 0, false, &cpm));
+        EXPECT_TRUE(history_live_cpm(t + 500u, false, &cpm));
+        EXPECT_INT(cpm, k[i].cpm);
+    }
     return 1;
 }
 
@@ -7028,7 +7099,7 @@ static int test_relp_close_discards_until_eof(void) {
         EXPECT_STREQ(out_, golden);                                          \
     } while (0)
 
-static int test_payload_full_matches_v2850(void) {
+static int test_payload_full_matches_golden(void) {
     tx_context_t c = payload_ctx(PAYLOAD_FULL);
     PAYLOAD_EQ(tx_build_madavi_body(&c, out_, sizeof out_), 1280, GOLDEN_FULL_MADAVI);
     PAYLOAD_EQ(tx_build_sensorc_geiger_body(&c, out_, sizeof out_), 600, GOLDEN_FULL_SC_GEIGER);
@@ -7044,7 +7115,7 @@ static int test_payload_full_matches_v2850(void) {
     return 1;
 }
 
-static int test_payload_env_only_matches_v2850(void) {
+static int test_payload_env_only_matches_golden(void) {
     tx_context_t c = payload_ctx(PAYLOAD_ENV_ONLY);
     PAYLOAD_EQ(tx_build_madavi_body(&c, out_, sizeof out_), 1280, GOLDEN_ENV_ONLY_MADAVI);
     PAYLOAD_EQ(tx_build_sensorc_bme_body(&c, out_, sizeof out_), 600, GOLDEN_ENV_ONLY_SC_BME);
@@ -7054,7 +7125,7 @@ static int test_payload_env_only_matches_v2850(void) {
     return 1;
 }
 
-static int test_payload_counts_only_matches_v2850(void) {
+static int test_payload_counts_only_matches_golden(void) {
     tx_context_t c = payload_ctx(PAYLOAD_COUNTS_ONLY);
     PAYLOAD_EQ(tx_build_madavi_body(&c, out_, sizeof out_), 1280, GOLDEN_COUNTS_ONLY_MADAVI);
     PAYLOAD_EQ(tx_build_sensorc_geiger_body(&c, out_, sizeof out_), 600, GOLDEN_COUNTS_ONLY_SC_GEIGER);
@@ -7078,6 +7149,27 @@ static tx_context_t payload_ctx_with(bool t, bool h, bool p) {
 
 #define HAS(s, part)    EXPECT_TRUE(strstr((s), (part)) != NULL)
 #define HAS_NO(s, part) EXPECT_TRUE(strstr((s), (part)) == NULL)
+
+static int test_payload_slow_rate_has_dose(void) {
+    // V2.8.52: 1 count in 150 s is 0.4 CPM, sent as 0. The dose comes from counts
+    // and time, so it is not 0. With the normal fixture the old formula (dose from
+    // the CPM) gives the same radiation_msi text; only this case tells them apart.
+    tx_context_t c = payload_ctx(PAYLOAD_COUNTS_ONLY);
+    c.gm_counts = 1;
+    c.cpm = c.cpm5 = c.cpm15 = 0;
+    char b[1600];
+    tx_build_sensorc_geiger_body(&c, b, sizeof b);
+    HAS(b, "\"counts_per_minute\", \"value\": \"0\"");
+    HAS(b, "\"radiation_msi\", \"value\": \"0.000001\"");
+    tx_build_luftdaten_body(&c, b, sizeof b, false);
+    HAS(b, "\"Si22G_counts_per_minute\", \"value\": \"0\"");
+    HAS(b, "\"Si22G_radiation_msi\", \"value\": \"0.000001\"");
+    tx_build_gmc_url(&c, b, sizeof b);
+    HAS(b, "&CPM=0&ACPM=0&uSV=0.0005");
+    tx_build_thingspeak_url(&c, b, sizeof b);
+    HAS(b, "&field1=0&field2=0.0005");
+    return 1;
+}
 
 static int test_payload_sensorc_no_pressure(void) {
     tx_context_t c = payload_ctx_with(true, true, false);
@@ -7307,6 +7399,10 @@ int main(int argc, char **argv) {
     RUN(test_clamp_u32_at_max);
     RUN(test_clamp_u32_above_max_saturates);
 
+    printf("== counts_to_cpm / counts_to_usvph ==\n");
+    RUN(test_counts_to_cpm);
+    RUN(test_counts_to_usvph);
+
     printf("== gmc_classify ==\n");
     RUN(test_gmc_guard_off_counts_when_past_gate);
     RUN(test_gmc_first_edge_never_guarded);
@@ -7501,6 +7597,8 @@ int main(int argc, char **argv) {
     RUN(test_history_first_tick_only_primes);
     RUN(test_history_samples_every_60s_not_sooner);
     RUN(test_history_cpm5_cpm15_ramp);
+    RUN(test_history_minute_uses_real_time);
+    RUN(test_history_hour_mean_rounds);
     RUN(test_history_clamps_huge_minute);
     RUN(test_history_top_bit_delta_reads_zero);
     RUN(test_history_source_switch_reprimes);
@@ -7513,6 +7611,7 @@ int main(int argc, char **argv) {
     RUN(test_live_stall_keeps_prestall_base);
     RUN(test_live_high_rate_no_overflow);
     RUN(test_live_ring_holds_60s_at_900ms_cadence);
+    RUN(test_live_cpm_rounds);
     RUN(test_live_sample_gate_900ms);
     RUN(test_live_ms_clock_wrap);
     RUN(test_live_source_switch_and_reset_restart);
@@ -7735,9 +7834,10 @@ int main(int argc, char **argv) {
     RUN(test_relp_connected_reports_backlog_at_connect);
     RUN(test_relp_connection_drop_during_drain_delivers);
     RUN(test_relp_idle_serverclose_split_across_reads_counted);
-    RUN(test_payload_full_matches_v2850);
-    RUN(test_payload_env_only_matches_v2850);
-    RUN(test_payload_counts_only_matches_v2850);
+    RUN(test_payload_full_matches_golden);
+    RUN(test_payload_env_only_matches_golden);
+    RUN(test_payload_counts_only_matches_golden);
+    RUN(test_payload_slow_rate_has_dose);
     RUN(test_payload_sensorc_no_pressure);
     RUN(test_payload_sensorc_no_humidity);
     RUN(test_payload_luftdaten_no_pressure);

@@ -2071,19 +2071,11 @@ static void lorawan_task(void *arg) {
         const bool send_p2 = have_p2 && lw_sched_port2_due(send_p1, s_p2_sent_once, lw_uptime_s(),
                                                            s_p2_last_s);
         if (!send_p1 && !send_p2) {
-            if (!s_nothing_logged) {
-                // V2.8.27: name the real reason when a reading exists but was refused.
-                if (env_any && !env_ok) {
-                    ESP_LOGW(TAG, "nothing to send: no Geiger tube enabled and the environment "
-                                  "reading is incomplete, no %s value (logged once until a frame "
-                                  "goes out again)", missing);
-                } else if (env_ok && !have_p2) {
-                    ESP_LOGW(TAG, "nothing to send: no Geiger tube enabled and the environment "
-                                  "reading is not a number (logged once until a frame goes out again)");
-                } else {
-                    ESP_LOGW(TAG, "nothing to send: no Geiger tube enabled and no environment reading "
-                                  "(logged once until a frame goes out again)");
-                }
+            // V2.8.52: only when there is no reading at all. A reading that was
+            // refused has its own line above, which names the reason.
+            if (!env_any && !s_nothing_logged) {
+                ESP_LOGW(TAG, "nothing to send: no Geiger tube enabled and no environment reading "
+                              "(logged once until a frame goes out again)");
                 s_nothing_logged = true;
             }
             continue;

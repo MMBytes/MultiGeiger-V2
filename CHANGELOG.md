@@ -9,6 +9,34 @@ For build / flash / release workflow see `README.md` and the `_build.cmd` / `_me
 
 ---
 
+## V2.8.52 — CPM is rounded instead of cut off
+
+For all boards. No change to the settings, to the way pulses are counted, or to
+the raw counts in the uploads.
+
+1. **CPM is now rounded to the nearest whole number.** Until now the decimals
+   were cut off: 95.96 counts per minute was shown and sent as 95, now as 96.
+   This applies to the uploads, MQTT, `/status`, the display and the log. These
+   CPM values are therefore about 0.5 higher on average than before, which can
+   show as a small step in a graph. The radiation has not changed. The dose on
+   the display is rounded in the same way.
+2. **The dose in the uploads is calculated from the counts and the measuring
+   time**, no longer from the cut-off CPM. It was slightly too low in the uploads
+   to sensor.community, GMCMap and ThingSpeak; at 20 CPM by about 2.5 % on
+   average. MQTT and `/status` already had the right dose.
+3. **The CPM graph on `/status` and the 5- and 15-minute averages use the real
+   length of each minute**, and the averages are rounded too. The node takes a
+   sample about once a minute, but it can be a little late, and after the daily
+   log upload some minutes late. All counts since the last sample were then taken
+   as one minute, which gave a false peak. These values change by less than the
+   CPM in point 1 and can also be slightly lower than before.
+4. **LoRaWAN: one log line less on a node without a Geiger tube.** If its
+   temperature, humidity or pressure reading was incomplete or not a number, the
+   log showed two lines for the same reason. Now it shows only the one that names
+   the problem.
+
+---
+
 ## V2.8.51 — A missing sensor value is left out instead of sent as 0
 
 For all boards. No change to the settings. Uploads in which temperature,

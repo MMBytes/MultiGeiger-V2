@@ -36,6 +36,15 @@ typedef enum {
  *         Out-of-range or Unknown → 0.0f (dose suppressed). */
 float tube_cps_to_usvph(uint32_t tube_type);
 
+/** @brief Dose rate in µSv/h for a number of counts in a time span (V2.8.52).
+ *
+ *  Takes the counts, not the CPM: CPM is a whole number, so a dose made from it
+ *  has the rounding error of the CPM and is 0 below 0.5 CPM.
+ *  @param counts     pulses in the span
+ *  @param ms         length of the span; 0 (no cycle yet) returns 0
+ *  @param tube_type  index (0..3); Unknown or out-of-range returns 0 */
+float counts_to_usvph(uint32_t counts, uint32_t ms, uint32_t tube_type);
+
 /** @brief Short human tube label ("Si22G", "SBM-19", …). Never NULL;
  *         out-of-range → "Unknown". */
 const char *tube_type_name(uint32_t tube_type);

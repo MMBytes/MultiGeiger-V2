@@ -16,7 +16,6 @@ exercises the real `main/*.c` code, not a copy of it.
 | `esp_err.h` | `esp_err_t`, common `ESP_*` codes, `esp_err_to_name()` | `config.h` (via `config_form.h`, `transmission.h`) |
 | `esp_http_server.h` | `httpd_req_t`, `httpd_resp_send_chunk()` (defined in the test) | `config_page.c` |
 | `driver/i2c_types.h` | opaque I2C bus / device handle types | `pm_sensor.h`, `noise_sensor.h` via `transmission.h` |
-| `driver/i2c_master.h` | the same two types, through `i2c_types.h` | nothing yet |
 
 Include order matters: the build passes `-I test/shim -I main`. A quoted
 `#include "x.h"` is resolved from the including file's own directory first, so

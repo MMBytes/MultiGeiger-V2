@@ -67,7 +67,7 @@ typedef struct {
     // V2.6.1: tube type index (tube_type_t) driving the cps→µSv/h dose factor.
     // Snapshotted from config_t.tube_type alongside tube_enabled so the worker
     // task derives dose with a stable factor even if /config Save swaps the tube
-    // mid-cycle. Used by tx_payload.c via tube_cps_to_usvph().
+    // mid-cycle. Used by tx_payload.c via counts_to_usvph().
     uint32_t tube_type;
 
     // Environmental readings. bme_valid = at least one of the three was measured

@@ -7,6 +7,7 @@
 #include "esp_log.h"
 
 #include "tube.h"        // tube_get_total_counts(), tube_is_enabled()
+#include "tube_logic.h"  // counts_to_cpm()
 #include "tube_pcnt.h"   // V2.5.16: tube_pcnt_filtered_total() (filtered source)
 
 static const char *TAG = "history";
@@ -64,7 +65,7 @@ static void ring_push(uint16_t *ring, uint8_t depth,
     if (*count < depth) (*count)++;
 }
 
-// Mean of the newest n samples (n clamped to count). 0 if empty.
+// Mean of the newest n samples (n clamped to count), rounded. 0 if empty.
 static uint16_t ring_mean_last(const uint16_t *ring, uint8_t depth,
                                uint8_t head, uint8_t count, uint8_t n) {
     if (count == 0) return 0;
@@ -74,7 +75,7 @@ static uint16_t ring_mean_last(const uint16_t *ring, uint8_t depth,
         uint8_t idx = (uint8_t)((head + depth - 1 - i) % depth);   // newest backwards
         sum += ring[idx];
     }
-    return (uint16_t)(sum / n);
+    return (uint16_t)((sum + n / 2u) / n);
 }
 
 void history_init(void) {
@@ -143,7 +144,8 @@ void history_tick(uint32_t now_ms, bool use_filtered) {
         s_filtered_src = use_filtered;
         return;
     }
-    if ((uint32_t)(now_ms - s_last_ms) < HIST_SAMPLE_MS) return;
+    uint32_t span_ms = now_ms - s_last_ms;    // unsigned, wrap-safe
+    if (span_ms < HIST_SAMPLE_MS) return;
     s_last_ms = now_ms;
 
     uint32_t d = total - s_last_total;        // unsigned, wrap-safe
@@ -157,7 +159,10 @@ void history_tick(uint32_t now_ms, bool use_filtered) {
     // A top-bit delta is that wrap (a real 2^31-count minute is physically
     // impossible) — read it as 0.
     if (d & 0x80000000u) d = 0;
-    uint16_t cpm = (d > 0xFFFEu) ? 0xFFFEu : (uint16_t)d;   // 60 s delta == CPM
+    // V2.8.52: rate over the real span. The main loop comes by about once a second,
+    // so a sample spans a little more than 60 s, and minutes after a long stall.
+    uint32_t rate = counts_to_cpm(d, span_ms);
+    uint16_t cpm = (rate > 0xFFFEu) ? 0xFFFEu : (uint16_t)rate;
 
     xSemaphoreTake(s_mux, portMAX_DELAY);
     ring_push(s_min, HIST_MIN_DEPTH, &s_min_head, &s_min_count, cpm);
@@ -169,7 +174,7 @@ void history_tick(uint32_t now_ms, bool use_filtered) {
     s_hour_sum += cpm;
     if (++s_hour_n >= HIST_MIN_PER_HR) {
         ring_push(s_hour, HIST_HOUR_DEPTH, &s_hour_head, &s_hour_count,
-                  (uint16_t)(s_hour_sum / HIST_MIN_PER_HR));
+                  (uint16_t)((s_hour_sum + HIST_MIN_PER_HR / 2u) / HIST_MIN_PER_HR));
         s_hour_sum = 0;
         s_hour_n = 0;
     }
@@ -287,6 +292,6 @@ bool history_live_cpm(uint32_t now_ms, bool use_filtered, uint32_t *cpm_out) {
         live_push(total, now_ms, use_filtered, bw);
         return false;
     }
-    *cpm_out = (uint32_t)(((uint64_t)d * 60000ULL) / span_ms);
+    *cpm_out = counts_to_cpm(d, span_ms);
     return true;
 }

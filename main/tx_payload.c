@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "tube_types.h"  // tube_cps_to_usvph() (dose factor)
+#include "tube_types.h"  // counts_to_usvph() (dose rate)
 #include "util.h"        // buf_append(), url_encode_query_value()
 
 // The JSON builders append with util.h's buf_append() and never with a bare
@@ -46,19 +46,17 @@ void tx_build_madavi_body(const tx_context_t *c, char *buf, size_t cap) {
     bool first = true;
     #define COMMA() do { if (!first) n = buf_append(buf, cap, n, ",\n"); first = false; } while (0)
 
-    if (c->bme_valid) {
-        // Madavi picks the graph by field name. With a pressure value we use the
-        // BME280_* names for every chip, because its value_type list knows no
-        // newer one (data-{ID}-bme280-highres.rrd). Without pressure the plain
-        // names go to its DHT graph (data-{ID}-dht-highres.rrd): the label there
-        // is wrong, the values are right, and there is no flat line at 0 Pa.
-        // V2.8.51: have_t/h/p decide, no longer "the value is above 0".
-        const char *name_t = c->have_p ? "BME280_temperature" : "temperature";
-        const char *name_h = c->have_p ? "BME280_humidity"    : "humidity";
-        if (c->have_t) n = append_value(buf, cap, n, &first, name_t, c->bme_temperature_c);
-        if (c->have_h) n = append_value(buf, cap, n, &first, name_h, c->bme_humidity_pct);
-        if (c->have_p) n = append_value(buf, cap, n, &first, "BME280_pressure", c->bme_pressure_pa);
-    }
+    // Madavi picks the graph by field name. With a pressure value we use the
+    // BME280_* names for every chip, because its value_type list knows no
+    // newer one (data-{ID}-bme280-highres.rrd). Without pressure the plain
+    // names go to its DHT graph (data-{ID}-dht-highres.rrd): the label there
+    // is wrong, the values are right, and there is no flat line at 0 Pa.
+    // V2.8.51: have_t/h/p decide, no longer "the value is above 0".
+    const char *name_t = c->have_p ? "BME280_temperature" : "temperature";
+    const char *name_h = c->have_p ? "BME280_humidity"    : "humidity";
+    if (c->have_t) n = append_value(buf, cap, n, &first, name_t, c->bme_temperature_c);
+    if (c->have_h) n = append_value(buf, cap, n, &first, name_h, c->bme_humidity_pct);
+    if (c->have_p) n = append_value(buf, cap, n, &first, "BME280_pressure", c->bme_pressure_pa);
     if (c->pm_valid) {
         // SPS30_* prefix matches Madavi's field-prefix routing convention
         // — keeps the PM RRDs separate from BME280_* in the back-end.
@@ -130,7 +128,7 @@ void tx_build_madavi_body(const tx_context_t *c, char *buf, size_t cap) {
 // --- sensor.community --------------------------------------------------------
 
 void tx_build_sensorc_geiger_body(const tx_context_t *c, char *buf, size_t cap) {
-    float msi = (c->cpm / 60.0f) * tube_cps_to_usvph(c->tube_type) / 1000.0f;  // mSv/h
+    float msi = counts_to_usvph(c->gm_counts, c->dt_ms, c->tube_type) / 1000.0f;  // mSv/h
     snprintf(buf, cap,
         "{\n"
         " \"software_version\": \"%s\",\n"
@@ -309,7 +307,7 @@ void tx_build_luftdaten_body(const tx_context_t *c, char *buf, size_t cap, bool 
     // radiation column), so skip the entire block for aqi.eco. openSenseMap's
     // luftdaten decoder drops it as well (see the header comment above).
     if (c->tube_enabled && !for_aqi) {
-        float msi = (c->cpm / 60.0f) * tube_cps_to_usvph(c->tube_type) / 1000.0f;
+        float msi = counts_to_usvph(c->gm_counts, c->dt_ms, c->tube_type) / 1000.0f;  // mSv/h
         COMMA();
         n = buf_append(buf, cap, n,
             "  {\"value_type\": \"Si22G_counts_per_minute\", \"value\": \"%lu\"},\n"
@@ -330,21 +328,19 @@ void tx_build_luftdaten_body(const tx_context_t *c, char *buf, size_t cap, bool 
                 (unsigned long)c->max_micro);
         }
     }
-    if (c->bme_valid) {
-        if (c->have_t) n = append_value(buf, cap, n, &first, "BME280_temperature", c->bme_temperature_c);
-        if (c->have_h) n = append_value(buf, cap, n, &first, "BME280_humidity", c->bme_humidity_pct);
-        if (c->have_p) n = append_value(buf, cap, n, &first, "BME280_pressure", c->bme_pressure_pa);
-        if (for_aqi) {
-            // V2.3.25 NAMF-style alias duplicates — aqi.eco's VALUE_MAPPING
-            // lists SHT3X_* first in temperature/humidity alias arrays and
-            // BMP_pressure as an accepted alias for pressure. Sending the
-            // same value under multiple aliases maximises compatibility
-            // against any future server-side preference change. Same numeric
-            // value, so picking SHT3X vs BME280 doesn't affect the data.
-            if (c->have_t) n = append_value(buf, cap, n, &first, "SHT3X_temperature", c->bme_temperature_c);
-            if (c->have_h) n = append_value(buf, cap, n, &first, "SHT3X_humidity", c->bme_humidity_pct);
-            if (c->have_p) n = append_value(buf, cap, n, &first, "BMP_pressure", c->bme_pressure_pa);
-        }
+    if (c->have_t) n = append_value(buf, cap, n, &first, "BME280_temperature", c->bme_temperature_c);
+    if (c->have_h) n = append_value(buf, cap, n, &first, "BME280_humidity", c->bme_humidity_pct);
+    if (c->have_p) n = append_value(buf, cap, n, &first, "BME280_pressure", c->bme_pressure_pa);
+    if (for_aqi) {
+        // V2.3.25 NAMF-style alias duplicates — aqi.eco's VALUE_MAPPING
+        // lists SHT3X_* first in temperature/humidity alias arrays and
+        // BMP_pressure as an accepted alias for pressure. Sending the
+        // same value under multiple aliases maximises compatibility
+        // against any future server-side preference change. Same numeric
+        // value, so picking SHT3X vs BME280 doesn't affect the data.
+        if (c->have_t) n = append_value(buf, cap, n, &first, "SHT3X_temperature", c->bme_temperature_c);
+        if (c->have_h) n = append_value(buf, cap, n, &first, "SHT3X_humidity", c->bme_humidity_pct);
+        if (c->have_p) n = append_value(buf, cap, n, &first, "BMP_pressure", c->bme_pressure_pa);
     }
     if (c->pm_valid) {
         COMMA();
@@ -420,7 +416,7 @@ void tx_build_radmon_url(const tx_context_t *c, char *url, size_t cap) {
 }
 
 void tx_build_gmc_url(const tx_context_t *c, char *url, size_t cap) {
-    float usv = (c->cpm / 60.0f) * tube_cps_to_usvph(c->tube_type);   // µSv/h
+    float usv = counts_to_usvph(c->gm_counts, c->dt_ms, c->tube_type);   // µSv/h
     // V2.8.5: percent-encode the two IDs, as Radmon's credentials have been
     // since V2.5.20 — an `&`, `+`, `%` or space in either broke the query.
     char aid_enc[CFG_USER_NAME_MAX * 3 + 1];
@@ -436,7 +432,7 @@ void tx_build_gmc_url(const tx_context_t *c, char *url, size_t cap) {
 void tx_build_thingspeak_url(const tx_context_t *c, char *url, size_t cap) {
     const char *base = c->thingspeak.use_https ? c->thingspeak.url_https
                                                : c->thingspeak.url_http;
-    float usv = (c->cpm / 60.0f) * tube_cps_to_usvph(c->tube_type);   // µSv/h
+    float usv = counts_to_usvph(c->gm_counts, c->dt_ms, c->tube_type);   // µSv/h
     // V2.8.5: percent-encode the write key (same reason as GMC above).
     char key_enc[CFG_TOKEN_MAX * 3 + 1];
     url_encode_query_value(key_enc, sizeof(key_enc), c->thingspeak_api_key);

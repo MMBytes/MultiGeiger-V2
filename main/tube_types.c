@@ -23,6 +23,10 @@ float tube_cps_to_usvph(uint32_t tube_type) {
     return (tube_type < TUBE_TYPE_COUNT) ? k_tubes[tube_type].cps_to_usvph : 0.0f;
 }
 
+float counts_to_usvph(uint32_t counts, uint32_t ms, uint32_t tube_type) {
+    return ms ? (counts * 1000.0f / ms) * tube_cps_to_usvph(tube_type) : 0.0f;
+}
+
 const char *tube_type_name(uint32_t tube_type) {
     return (tube_type < TUBE_TYPE_COUNT) ? k_tubes[tube_type].name : "Unknown";
 }

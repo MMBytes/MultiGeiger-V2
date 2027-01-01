@@ -32,6 +32,18 @@ __attribute__((always_inline)) static inline uint32_t clamp_u32(uint64_t v) {
     return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
 }
 
+/** @brief Counts in a time span as counts per minute, rounded to the nearest whole number.
+ *
+ *  V2.8.52: the one place for this sum. It was written out in several places that
+ *  all cut the decimals off, which reads 0.5 CPM low on average. 64 bits, because
+ *  counts * 60000 overflows 32 bits from 71583 counts.
+ *  @param counts  pulses in the span
+ *  @param ms      length of the span; 0 (no cycle yet) returns 0
+ */
+static inline uint32_t counts_to_cpm(uint32_t counts, uint32_t ms) {
+    return ms ? clamp_u32(((uint64_t)counts * 60000u + ms / 2u) / ms) : 0;
+}
+
 /** @brief Outcome of classifying one GMC tube edge in the count ISR. */
 typedef enum {
     GMC_COUNT,          /**< Real pulse: increment counts; becomes new "last counted". */

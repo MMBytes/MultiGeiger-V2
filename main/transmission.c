@@ -569,7 +569,7 @@ static int send_radmon(const tx_context_t *c) {
 //
 // V2.5.6: CPM carries the current per-cycle CPM; ACPM carries the rolling
 // 5-min mean (cpm5) from history.c (current cpm during ramp-up). uSV is the
-// per-cycle dose derived from the current CPM.
+// per-cycle dose, from the counts and time of the cycle (V2.8.52).
 static int send_gmc(const tx_context_t *c) {
     if (!c->gmc_account_id[0] || !c->gmc_geiger_id[0]) {
         ESP_LOGW(TAG, "GMC: account/counter ID empty, skipping.");

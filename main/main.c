@@ -64,8 +64,8 @@
 #include "tls_cert.h"          // V2.8.0: per-device HTTPS credential (PSRAM boards)
 #include "transmission.h"
 #include "tube.h"
-#include "tube_types.h"     // tube_cps_to_usvph() (was reached through transmission.h)
-#include "tube_logic.h"   // V2.6.31: pcnt_blank_wide (width-aware blank subtract)
+#include "tube_types.h"     // counts_to_usvph(), tube_cps_to_usvph()
+#include "tube_logic.h"   // counts_to_cpm(), pcnt_blank_wide (width-aware blank subtract)
 #include "tube_pcnt.h"   // V2.5.16: PCNT pulse-width comb (V2.7.4: always on)
 #include "ota_guard.h"   // V2.8.20: OTA rollback — confirm the running image after probation
 #include "task_prio.h"   // V2.8.34: TASK_PRIO_MAIN
@@ -650,17 +650,14 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
 }
 
 static void build_tx_context(tx_context_t *ctx,
-                             uint32_t dt_ms, uint32_t counts, uint32_t hv_pulses,
+                             uint32_t dt_ms, uint32_t counts, uint32_t cpm,
+                             uint32_t hv_pulses,
                              uint32_t min_us, uint32_t max_us,
                              bool have_t, bool have_h, bool have_p,
                              float bme_t, float bme_h, float bme_p,
                              bool pm_valid, const pm_sample_t *pm,
                              bool noise_valid, const noise_sample_t *noise) {
     memset(ctx, 0, sizeof(*ctx));
-    uint32_t cpm = 0;
-    if (dt_ms > 0) {
-        cpm = (uint32_t)(((uint64_t)counts * 60000ULL) / dt_ms);
-    }
     ctx->dt_ms        = dt_ms;
     ctx->gm_counts    = counts;
     ctx->cpm          = cpm;
@@ -876,7 +873,7 @@ static void display_live_tick(uint32_t now_ms, bool use_filtered) {
         if (!live_ok) return;
         cpm = (live_cpm > 99999u) ? 99999 : (int)live_cpm;
         float usvph = (live_cpm / 60.0f) * tube_cps_to_usvph(g_cfg.tube_type);
-        nsvph = (int)(usvph * 1000.0f);
+        nsvph = (int)(usvph * 1000.0f + 0.5f);
     }
     display_running((int)(up_us / 1000000LL), nsvph, cpm, g_cfg.show_display);
     s_drawn        = true;
@@ -1055,9 +1052,9 @@ static void do_tx_cycle(void) {
     uint32_t hv_pulses_delta = hv_pulses - s_last_uploaded_hv_pulses;
     s_last_uploaded_hv_pulses = hv_pulses;
 
-    float cps = (dt_ms > 0) ? (counts * 1000.0f / dt_ms) : 0.0f;
-    float usvph = cps * tube_cps_to_usvph(g_cfg.tube_type);
-    uint32_t cpm = (dt_ms > 0) ? (uint32_t)(((uint64_t)counts * 60000ULL) / dt_ms) : 0;
+    float    usvph   = counts_to_usvph(counts, dt_ms, g_cfg.tube_type);
+    uint32_t cpm     = counts_to_cpm(counts, dt_ms);
+    uint32_t cpm_raw = counts_to_cpm(counts_raw, dt_ms);   // before the width filter
     wifi_ap_record_t ap_rec = { 0 };   // stays zero without an AP (BSSID + ch below)
     int rssi = main_sta_ap_info(&ap_rec) ? ap_rec.rssi : -127;
 
@@ -1091,8 +1088,6 @@ static void do_tx_cycle(void) {
         // the unfiltered reading stays in the log. removed = how many ISR counts
         // the width filter dropped this cycle.
         if (filtering) {
-            uint32_t cpm_raw = (dt_ms > 0)
-                ? (uint32_t)(((uint64_t)counts_raw * 60000ULL) / dt_ms) : 0;
             // V2.6.29: `removed` = the WIDTH filter's own effect. The ISR
             // reference must be blank-corrected: counts_raw EXCLUDES blanked
             // phantoms while pc[widest] still INCLUDES them (they pass the
@@ -1306,8 +1301,7 @@ static void do_tx_cycle(void) {
     g_last_cpm       = cpm;
     g_last_usvph     = usvph;
     g_last_filtering = filtering;          // V2.5.16: /status filter indicator
-    g_last_cpm_raw   = (dt_ms > 0)
-        ? (uint32_t)(((uint64_t)counts_raw * 60000ULL) / dt_ms) : 0;
+    g_last_cpm_raw   = cpm_raw;
     g_last_filter_width_ns = filtering ? tube_pcnt_width_ns(TUBE_PCNT_NWIDTHS - 1) : 0;
     g_last_hv_pulses       = hv_pulses;        // cumulative — MQTT
     g_last_hv_pulses_delta = hv_pulses_delta;  // per-cycle — status page + HTTPS uploads
@@ -1330,7 +1324,7 @@ static void do_tx_cycle(void) {
     // Radiation page). V2.8.3: single-page radiation mode no longer draws
     // here — display_live_tick() redraws ~1 Hz from the main loop with a live
     // 60 s CPM, so the panel is not tied to the TX cycle any more.
-    int rad_nsvph  = g_cfg.tube_enabled ? (int)(usvph * 1000.0f) : 0;
+    int rad_nsvph  = g_cfg.tube_enabled ? (int)(usvph * 1000.0f + 0.5f) : 0;
     int cpm_disp   = g_cfg.tube_enabled ? (int)cpm : 0;
 
     float bme_t = 0, bme_h = 0, bme_p = 0;
@@ -1627,7 +1621,7 @@ static void do_tx_cycle(void) {
     // above. The legacy CSV archives (sensor.community / Madavi / Radmon)
     // expect per-cycle delta, matching V1.x firmware behaviour.
     tx_context_t ctx;
-    build_tx_context(&ctx, dt_ms, counts, hv_pulses_delta, min_us, max_us,
+    build_tx_context(&ctx, dt_ms, counts, cpm, hv_pulses_delta, min_us, max_us,
                      have_t, have_h, have_p, bme_t, bme_h, bme_p,
                      pm_valid, &pm,
                      noise_valid, &noise);
